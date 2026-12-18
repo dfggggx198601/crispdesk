@@ -14,8 +14,10 @@ import android.media.projection.MediaProjectionManager
 import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
+import android.text.InputType
 import android.view.Gravity
 import android.widget.Button
+import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
@@ -29,6 +31,7 @@ class MainActivity : Activity() {
     }
 
     private lateinit var statusBadge: TextView
+    private lateinit var macUrlInput: EditText
     private lateinit var a11yStatusText: TextView
     private lateinit var urlText: TextView
     private lateinit var codeText: TextView
@@ -59,7 +62,7 @@ class MainActivity : Activity() {
         root.addView(container)
 
         val title = TextView(this).apply {
-            text = "CrispDesk Android Host"
+            text = "CrispDesk"
             textSize = 24f
             setTextColor(Color.WHITE)
             typeface = Typeface.DEFAULT_BOLD
@@ -67,12 +70,86 @@ class MainActivity : Activity() {
         container.addView(title)
 
         val subtitle = TextView(this).apply {
-            text = "Zero-root P2P screen share & remote touch control"
+            text = "双向低延迟远控 · 手机控 Mac / 电脑控手机"
             textSize = 13f
             setTextColor(Color.parseColor("#94A3B8"))
-            setPadding(0, dp(4), 0, dp(18))
+            setPadding(0, dp(4), 0, dp(16))
         }
         container.addView(subtitle)
+
+        // Remote Control My Mac Card (Scheme A fast native fullscreen entry)
+        val savedMacUrl = getSharedPreferences(RemoteViewerActivity.PREFS_NAME, Context.MODE_PRIVATE)
+            .getString(RemoteViewerActivity.PREF_MAC_URL, RemoteViewerActivity.DEFAULT_MAC_URL)
+            ?: RemoteViewerActivity.DEFAULT_MAC_URL
+
+        val macCard = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(16), dp(14), dp(16), dp(16))
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#131C2E"))
+                cornerRadius = dp(16).toFloat()
+                setStroke(dp(1), Color.parseColor("#2563EB"))
+            }
+
+            addView(TextView(this@MainActivity).apply {
+                text = "手机控制我的 Mac / 电脑 (全屏低延迟)"
+                textSize = 15f
+                setTextColor(Color.parseColor("#93C5FD"))
+                typeface = Typeface.DEFAULT_BOLD
+            })
+
+            addView(TextView(this@MainActivity).apply {
+                text = "支持 60/120fps 硬件解码、触控板/直触切换、⌘⌃⌥⇧ 修饰键栏与文件互传"
+                textSize = 12f
+                setTextColor(Color.parseColor("#94A3B8"))
+                setPadding(0, dp(4), 0, dp(10))
+            })
+
+            macUrlInput = EditText(this@MainActivity).apply {
+                setText(savedMacUrl)
+                hint = RemoteViewerActivity.DEFAULT_MAC_URL
+                textSize = 14f
+                setTextColor(Color.WHITE)
+                setHintTextColor(Color.parseColor("#64748B"))
+                typeface = Typeface.MONOSPACE
+                inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
+                setSingleLine(true)
+                setPadding(dp(12), dp(10), dp(12), dp(10))
+                background = roundedBg("#0B0F19", 10)
+            }
+            addView(macUrlInput, lpMarginBottom(12))
+
+            val macBtnRow = LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.HORIZONTAL
+            }
+            val connectAutoBtn = makeButton("全屏连接 Mac", "#3B82F6", "#FFFFFF") {
+                openRemoteMac(startLandscape = false)
+            }
+            val connectLandscapeBtn = makeButton("横屏全屏连接", "#10B981", "#042F2E") {
+                openRemoteMac(startLandscape = true)
+            }
+            macBtnRow.addView(
+                connectAutoBtn,
+                LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                    marginEnd = dp(8)
+                }
+            )
+            macBtnRow.addView(
+                connectLandscapeBtn,
+                LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            )
+            addView(macBtnRow)
+        }
+        container.addView(macCard, lpMarginBottom(18))
+
+        val hostHeader = TextView(this).apply {
+            text = "手机被控模式 (让电脑控制本手机)"
+            textSize = 13f
+            setTextColor(Color.parseColor("#94A3B8"))
+            typeface = Typeface.DEFAULT_BOLD
+            setPadding(0, 0, 0, dp(8))
+        }
+        container.addView(hostHeader)
 
         statusBadge = TextView(this).apply {
             textSize = 14f
@@ -169,7 +246,27 @@ class MainActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
+        val latestMacUrl = getSharedPreferences(RemoteViewerActivity.PREFS_NAME, Context.MODE_PRIVATE)
+            .getString(RemoteViewerActivity.PREF_MAC_URL, RemoteViewerActivity.DEFAULT_MAC_URL)
+            ?: RemoteViewerActivity.DEFAULT_MAC_URL
+        if (::macUrlInput.isInitialized && macUrlInput.text.toString() != latestMacUrl && !macUrlInput.hasFocus()) {
+            macUrlInput.setText(latestMacUrl)
+        }
         refreshUi()
+    }
+
+    private fun openRemoteMac(startLandscape: Boolean) {
+        val url = RemoteViewerActivity.normalizeUrl(macUrlInput.text?.toString().orEmpty())
+        macUrlInput.setText(url)
+        getSharedPreferences(RemoteViewerActivity.PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putString(RemoteViewerActivity.PREF_MAC_URL, url)
+            .apply()
+        val intent = Intent(this, RemoteViewerActivity::class.java).apply {
+            putExtra(RemoteViewerActivity.EXTRA_TARGET_URL, url)
+            putExtra(RemoteViewerActivity.EXTRA_START_LANDSCAPE, startLandscape)
+        }
+        startActivity(intent)
     }
 
     override fun onDestroy() {
