@@ -26,7 +26,7 @@ class ScreenStreamer(
     private val projection: MediaProjection,
     private val maxLongEdge: Int = 1280,
     private val targetFps: Int = 60,
-    private val bitrateBps: Int = 5_000_000,
+    private val bitrateBps: Int = 7_000_000,
     private val onMetaChanged: (width: Int, height: Int, fps: Int) -> Unit,
     private val onEncodedFrame: (frameId: Int, timestampUs: Long, keyframe: Boolean, annexB: ByteArray) -> Unit
 ) {
@@ -100,8 +100,7 @@ class ScreenStreamer(
                 setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
                 setInteger(MediaFormat.KEY_BIT_RATE, bitrateBps)
                 setInteger(MediaFormat.KEY_FRAME_RATE, targetFps)
-                // Avoid periodic 2s keyframe bitrate spikes; keyframes are requested on connect/recovery.
-                setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 10)
+                setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 3)
                 setInteger(MediaFormat.KEY_BITRATE_MODE, MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR)
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
                     setInteger(MediaFormat.KEY_PRIORITY, 0) // Realtime

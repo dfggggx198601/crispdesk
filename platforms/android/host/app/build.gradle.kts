@@ -11,8 +11,8 @@ android {
         applicationId = "dev.crispdesk.host"
         minSdk = 26
         targetSdk = 34
-        versionCode = 4
-        versionName = "0.2.3"
+        versionCode = 5
+        versionName = "0.2.4"
     }
 
     signingConfigs {

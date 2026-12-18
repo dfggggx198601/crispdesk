@@ -147,7 +147,7 @@ class CrispServer(
                 output.flush()
 
                 socket.soTimeout = 0
-                val client = WsClient(socket, socket.getOutputStream())
+                val client = WsClient(socket, socket.getOutputStream(), onViewerConnected)
                 clients.add(client)
                 onClientCountChanged(clients.size)
                 client.sendText(lastMetaJson)
@@ -284,12 +284,15 @@ class CrispServer(
 
     private class WsClient(
         private val socket: Socket,
-        private val out: java.io.OutputStream
+        private val out: java.io.OutputStream,
+        private val onKeyframeRequested: () -> Unit
     ) {
         val closed = AtomicBoolean(false)
         private val writeExec: ExecutorService = Executors.newSingleThreadExecutor()
         @Volatile
         private var queuedVideoFrames = 0
+        @Volatile
+        private var droppingUntilKeyframe = false
 
         fun sendText(text: String) {
             val bytes = text.toByteArray(Charsets.UTF_8)
@@ -301,8 +304,16 @@ class CrispServer(
         }
 
         fun sendVideo(frameBytes: ByteArray, isKeyframe: Boolean) {
-            // Allow tiny burst absorption (2 frames) while still bounding latency.
-            if (!isKeyframe && queuedVideoFrames >= 2) return
+            // Never drop a single middle P-frame and keep sending later P-frames (causes H.264 ghosting).
+            // Only shed load on genuine backlog (> 10 frames), then wait cleanly for the next IDR keyframe.
+            if (droppingUntilKeyframe) {
+                if (!isKeyframe) return
+                droppingUntilKeyframe = false
+            } else if (!isKeyframe && queuedVideoFrames >= 10) {
+                droppingUntilKeyframe = true
+                onKeyframeRequested()
+                return
+            }
             queuedVideoFrames++
             writeExec.execute {
                 try {
