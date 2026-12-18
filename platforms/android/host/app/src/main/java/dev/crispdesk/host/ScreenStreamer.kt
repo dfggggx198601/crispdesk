@@ -19,13 +19,14 @@ import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * Zero-copy MediaProjection -> VirtualDisplay -> Hardware MediaCodec H.264 encoder.
+ * Tuned for ultra-low-latency 60fps streaming (0 B-frames, real-time priority, high operating rate).
  */
 class ScreenStreamer(
     private val context: Context,
     private val projection: MediaProjection,
-    private val maxLongEdge: Int = 1280,
+    private val maxLongEdge: Int = 1440,
     private val targetFps: Int = 60,
-    private val bitrateBps: Int = 6_000_000,
+    private val bitrateBps: Int = 8_000_000,
     private val onMetaChanged: (width: Int, height: Int, fps: Int) -> Unit,
     private val onEncodedFrame: (frameId: Int, timestampUs: Long, keyframe: Boolean, annexB: ByteArray) -> Unit
 ) {
@@ -58,24 +59,7 @@ class ScreenStreamer(
         encodedWidth = encW
         encodedHeight = encH
 
-        val format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, encW, encH).apply {
-            setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
-            setInteger(MediaFormat.KEY_BIT_RATE, bitrateBps)
-            setInteger(MediaFormat.KEY_FRAME_RATE, targetFps)
-            setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 2)
-            setInteger(MediaFormat.KEY_BITRATE_MODE, MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR)
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
-            }
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-                setInteger(MediaFormat.KEY_PRIORITY, 0) // Realtime priority
-            }
-            // Request periodic refresh when screen is static so new viewers get fast picture.
-            setLong(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, 100_000L)
-        }
-
-        val enc = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
-        enc.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+        val enc = configureEncoder(encW, encH)
         val surface = enc.createInputSurface()
         enc.start()
 
@@ -102,7 +86,51 @@ class ScreenStreamer(
         virtualDisplay = vd
         onMetaChanged(encW, encH, targetFps)
 
-        drainThread = Thread({ drainLoop(enc) }, "CrispEncoderDrain").apply { start() }
+        drainThread = Thread({ drainLoop(enc) }, "CrispEncoderDrain").apply {
+            priority = Thread.MAX_PRIORITY
+            start()
+        }
+    }
+
+    private fun configureEncoder(encW: Int, encH: Int): MediaCodec {
+        val baseFormat = { strictLowLatency: Boolean ->
+            MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, encW, encH).apply {
+                setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
+                setInteger(MediaFormat.KEY_BIT_RATE, bitrateBps)
+                setInteger(MediaFormat.KEY_FRAME_RATE, targetFps)
+                // Avoid periodic 2s keyframe bitrate spikes; keyframes are requested on connect/recovery.
+                setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 10)
+                setInteger(MediaFormat.KEY_BITRATE_MODE, MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                    setInteger(MediaFormat.KEY_PRIORITY, 0) // Realtime
+                }
+                if (strictLowLatency) {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                        setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0)
+                    }
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                        setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
+                    }
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                        setInteger(MediaFormat.KEY_OPERATING_RATE, targetFps)
+                    }
+                }
+                setLong(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, 250_000L)
+            }
+        }
+
+        val enc = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
+        try {
+            enc.configure(baseFormat(true), null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+            return enc
+        } catch (_: Throwable) {
+            enc.release()
+        }
+
+        // Fallback for strict OEM codecs that reject OPERATING_RATE / LOW_LATENCY hints.
+        val fallback = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
+        fallback.configure(baseFormat(false), null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+        return fallback
     }
 
     fun requestKeyframe() {
@@ -157,7 +185,7 @@ class ScreenStreamer(
         val info = MediaCodec.BufferInfo()
         while (running.get()) {
             val index = try {
-                enc.dequeueOutputBuffer(info, 25_000L)
+                enc.dequeueOutputBuffer(info, 10_000L)
             } catch (_: Throwable) {
                 break
             }

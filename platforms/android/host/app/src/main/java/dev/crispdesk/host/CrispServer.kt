@@ -87,6 +87,10 @@ class CrispServer(
                 break
             }
             socket.tcpNoDelay = true
+            try {
+                socket.sendBufferSize = 256 * 1024
+            } catch (_: Throwable) {
+            }
             Thread({ handleConnection(socket) }, "CrispConn-${socket.port}").start()
         }
     }
@@ -295,8 +299,8 @@ class CrispServer(
         }
 
         fun sendVideo(frameBytes: ByteArray, isKeyframe: Boolean) {
-            // Drop stale non-keyframes if network backs up so latency never snowballs.
-            if (!isKeyframe && queuedVideoFrames >= 2) return
+            // Drop stale non-keyframes immediately if previous frame is still flushing.
+            if (!isKeyframe && queuedVideoFrames >= 1) return
             queuedVideoFrames++
             writeExec.execute {
                 try {

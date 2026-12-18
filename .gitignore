@@ -11,6 +11,8 @@ build/
 .flutter-plugins-dependencies
 
 # Native builds
+/dist
+*.apk
 *.exe
 *.dll
 *.so

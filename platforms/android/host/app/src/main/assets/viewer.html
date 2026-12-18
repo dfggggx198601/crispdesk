@@ -48,9 +48,7 @@
   }
   button:hover { background: #334155; }
   button:active { transform: scale(0.97); }
-  .textBox {
-    display: flex; gap: 6px; align-items: center;
-  }
+  .textBox { display: flex; gap: 6px; align-items: center; }
   input[type=text], input[type=password] {
     background: #0f172a; color: #f8fafc; border: 1px solid #334155;
     border-radius: 8px; padding: 6px 10px; font-size: 12px; outline: none;
@@ -133,11 +131,13 @@
   let decoder = null;
   let configured = false;
   let waitedKeyframe = false;
+  let pendingFrame = null;
+  let rafScheduled = false;
   let videoW = 720, videoH = 1280;
   let deviceName = 'Android';
   let a11yEnabled = false;
   let seq = 1;
-  let decodedFrames = 0;
+  let renderedFrames = 0;
   let rxBytes = 0;
   let lastStatAt = performance.now();
 
@@ -146,14 +146,32 @@
     dot.className = 'dot' + (cls ? ' ' + cls : '');
   }
 
+  function paintLatest() {
+    rafScheduled = false;
+    const frame = pendingFrame;
+    if (!frame) return;
+    pendingFrame = null;
+    if (canvas.width !== frame.displayWidth || canvas.height !== frame.displayHeight) {
+      canvas.width = frame.displayWidth;
+      canvas.height = frame.displayHeight;
+    }
+    ctx.drawImage(frame, 0, 0, canvas.width, canvas.height);
+    frame.close();
+    renderedFrames++;
+  }
+
   function ensureDecoder(width, height) {
     if (!('VideoDecoder' in window)) {
-      setStatus('当前浏览器不支持 WebCodecs，请用最新版 Chrome / Edge 打开', 'err');
+      setStatus('WebCodecs 需要 HTTPS 或 127.0.0.1 访问（请通过本地代理打开）', 'err');
       return;
     }
     if (decoder && configured && videoW === width && videoH === height) return;
     if (decoder) {
       try { decoder.close(); } catch {}
+    }
+    if (pendingFrame) {
+      try { pendingFrame.close(); } catch {}
+      pendingFrame = null;
     }
     videoW = width;
     videoH = height;
@@ -163,22 +181,21 @@
 
     decoder = new VideoDecoder({
       output(frame) {
-        if (canvas.width !== frame.displayWidth || canvas.height !== frame.displayHeight) {
-          canvas.width = frame.displayWidth;
-          canvas.height = frame.displayHeight;
+        if (pendingFrame) pendingFrame.close();
+        pendingFrame = frame;
+        if (!rafScheduled) {
+          rafScheduled = true;
+          requestAnimationFrame(paintLatest);
         }
-        ctx.drawImage(frame, 0, 0, canvas.width, canvas.height);
-        frame.close();
-        decodedFrames++;
       },
       error(e) {
         console.error('VideoDecoder error:', e);
         configured = false;
-        sendNav(9); // Request keyframe
+        sendNav(9);
       },
     });
     decoder.configure({
-      codec: 'avc1.640028',
+      codec: 'avc1.64002a',
       hardwareAcceleration: 'prefer-hardware',
       optimizeForLatency: true,
     });
@@ -195,10 +212,12 @@
     setStatus('正在连接手机…');
     const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
     const url = `${proto}//${location.host}/ws?token=${encodeURIComponent(token)}`;
+    let opened = false;
     ws = new WebSocket(url);
     ws.binaryType = 'arraybuffer';
 
     ws.onopen = () => {
+      opened = true;
       setStatus(`已连接 ${deviceName}`, 'ok');
       sendNav(9);
     };
@@ -237,7 +256,7 @@
         if (!isKey) return;
         waitedKeyframe = true;
       }
-      if (decoder.decodeQueueSize > 3 && !isKey) return;
+      if (decoder.decodeQueueSize > 2 && !isKey) return;
 
       try {
         decoder.decode(new EncodedVideoChunk({
@@ -252,8 +271,17 @@
     };
 
     ws.onclose = () => {
-      setStatus('连接已断开，2 秒后重连…', 'err');
       waitedKeyframe = false;
+      if (!opened) {
+        sessionStorage.removeItem('crisp_token');
+        token = '';
+        setStatus('访问码无效或已变更，请重新输入手机上的 6 位码', 'err');
+        authOverlay.style.display = 'flex';
+        tokenInput.value = '';
+        tokenInput.focus();
+        return;
+      }
+      setStatus('连接已断开，2 秒后重连…', 'err');
       setTimeout(() => {
         if (!ws || ws.readyState === WebSocket.CLOSED) connect();
       }, 2000);
@@ -264,10 +292,10 @@
     const now = performance.now();
     const dt = (now - lastStatAt) / 1000;
     if (dt >= 1.0) {
-      const fps = Math.round(decodedFrames / dt);
+      const fps = Math.round(renderedFrames / dt);
       const mbps = ((rxBytes * 8) / dt / 1e6).toFixed(1);
       statsEl.textContent = `${canvas.width}×${canvas.height} · ${fps} fps · ${mbps} Mbps`;
-      decodedFrames = 0;
+      renderedFrames = 0;
       rxBytes = 0;
       lastStatAt = now;
     }
@@ -315,21 +343,26 @@
   }
 
   let dragging = false;
+  let lastMoveSentAt = 0;
   canvas.addEventListener('pointerdown', (ev) => {
     if (ev.button === 2) {
       ev.preventDefault();
-      sendNav(1); // Right-click = Android Back
+      sendNav(1);
       return;
     }
     if (ev.button !== 0) return;
     ev.preventDefault();
     dragging = true;
+    lastMoveSentAt = performance.now();
     canvas.setPointerCapture(ev.pointerId);
     sendTouch(0, ev);
   });
   canvas.addEventListener('pointermove', (ev) => {
     if (!dragging) return;
     ev.preventDefault();
+    const now = performance.now();
+    if (now - lastMoveSentAt < 12) return;
+    lastMoveSentAt = now;
     sendTouch(1, ev);
   });
   canvas.addEventListener('pointerup', (ev) => {
