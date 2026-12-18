@@ -24,14 +24,16 @@ import java.util.concurrent.atomic.AtomicInteger
 class ScreenStreamer(
     private val context: Context,
     private val projection: MediaProjection,
-    private val maxLongEdge: Int = 1440,
+    private val maxLongEdge: Int = 1280,
     private val targetFps: Int = 60,
-    private val bitrateBps: Int = 8_000_000,
+    private val bitrateBps: Int = 5_000_000,
     private val onMetaChanged: (width: Int, height: Int, fps: Int) -> Unit,
     private val onEncodedFrame: (frameId: Int, timestampUs: Long, keyframe: Boolean, annexB: ByteArray) -> Unit
 ) {
     private val running = AtomicBoolean(false)
     private val frameSeq = AtomicInteger(1)
+    @Volatile
+    private var lastKeyframeReqMs: Long = 0L
 
     @Volatile
     private var codec: MediaCodec? = null
@@ -135,6 +137,9 @@ class ScreenStreamer(
 
     fun requestKeyframe() {
         val enc = codec ?: return
+        val now = System.currentTimeMillis()
+        if (now - lastKeyframeReqMs < 400L) return
+        lastKeyframeReqMs = now
         try {
             val params = Bundle().apply {
                 putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME, 0)
@@ -249,10 +254,11 @@ class ScreenStreamer(
     }
 
     private fun fitDimensions(rawW: Int, rawH: Int, maxLongEdge: Int): Pair<Int, Int> {
-        val longEdge = maxOf(rawW, rawH).coerceAtLeast(2)
+        val longEdge = maxOf(rawW, rawH).coerceAtLeast(16)
         val scale = if (longEdge > maxLongEdge) maxLongEdge.toDouble() / longEdge else 1.0
-        val w = ((rawW * scale).toInt() and 1.inv()).coerceAtLeast(2)
-        val h = ((rawH * scale).toInt() and 1.inv()).coerceAtLeast(2)
+        // Align to 16px macroblocks for maximum hardware MediaCodec compatibility & speed.
+        val w = ((rawW * scale).toInt() and 15.inv()).coerceAtLeast(16)
+        val h = ((rawH * scale).toInt() and 15.inv()).coerceAtLeast(16)
         return w to h
     }
 }

@@ -131,8 +131,9 @@
   let decoder = null;
   let configured = false;
   let waitedKeyframe = false;
-  let pendingFrame = null;
-  let rafScheduled = false;
+  const frameQueue = [];
+  const MAX_SMOOTH_QUEUE = 4;
+  let rafRunning = false;
   let videoW = 720, videoH = 1280;
   let deviceName = 'Android';
   let a11yEnabled = false;
@@ -146,11 +147,23 @@
     dot.className = 'dot' + (cls ? ' ' + cls : '');
   }
 
-  function paintLatest() {
-    rafScheduled = false;
-    const frame = pendingFrame;
-    if (!frame) return;
-    pendingFrame = null;
+  function clearFrameQueue() {
+    while (frameQueue.length) {
+      try { frameQueue.shift().close(); } catch {}
+    }
+  }
+
+  function renderTick() {
+    if (frameQueue.length === 0) {
+      rafRunning = false;
+      return;
+    }
+    // If Wi-Fi burst dumped more than MAX_SMOOTH_QUEUE frames, drop oldest extras to keep latency tight.
+    while (frameQueue.length > MAX_SMOOTH_QUEUE) {
+      try { frameQueue.shift().close(); } catch {}
+    }
+    // Pace exactly 1 decoded frame per display VSync so Wi-Fi jitter bursts play out at silky 60fps.
+    const frame = frameQueue.shift();
     if (canvas.width !== frame.displayWidth || canvas.height !== frame.displayHeight) {
       canvas.width = frame.displayWidth;
       canvas.height = frame.displayHeight;
@@ -158,6 +171,11 @@
     ctx.drawImage(frame, 0, 0, canvas.width, canvas.height);
     frame.close();
     renderedFrames++;
+    if (frameQueue.length > 0) {
+      requestAnimationFrame(renderTick);
+    } else {
+      rafRunning = false;
+    }
   }
 
   function ensureDecoder(width, height) {
@@ -169,10 +187,7 @@
     if (decoder) {
       try { decoder.close(); } catch {}
     }
-    if (pendingFrame) {
-      try { pendingFrame.close(); } catch {}
-      pendingFrame = null;
-    }
+    clearFrameQueue();
     videoW = width;
     videoH = height;
     canvas.width = width;
@@ -181,11 +196,13 @@
 
     decoder = new VideoDecoder({
       output(frame) {
-        if (pendingFrame) pendingFrame.close();
-        pendingFrame = frame;
-        if (!rafScheduled) {
-          rafScheduled = true;
-          requestAnimationFrame(paintLatest);
+        frameQueue.push(frame);
+        while (frameQueue.length > MAX_SMOOTH_QUEUE + 2) {
+          try { frameQueue.shift().close(); } catch {}
+        }
+        if (!rafRunning) {
+          rafRunning = true;
+          requestAnimationFrame(renderTick);
         }
       },
       error(e) {

@@ -37,6 +37,14 @@ jobs:
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.7'
+      - name: Decode persistent signing keystore
+        if: ${{ secrets.ANDROID_KEYSTORE_B64 != '' }}
+        shell: bash
+        env:
+          ANDROID_KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_B64 }}
+        run: |
+          echo "$ANDROID_KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/crispdesk-android.jks"
+          echo "CRISPDESK_KEYSTORE_PATH=$RUNNER_TEMP/crispdesk-android.jks" >> "$GITHUB_ENV"
       - name: Build CrispDesk Android Host Debug APK
         working-directory: platforms/android/host
         run: gradle assembleDebug --no-daemon

@@ -89,6 +89,8 @@ class CrispServer(
             socket.tcpNoDelay = true
             try {
                 socket.sendBufferSize = 256 * 1024
+                // DSCP EF (0xB8) maps to WMM Voice/Video high-priority Wi-Fi queue to minimize Beacon jitter.
+                socket.trafficClass = 0xB8
             } catch (_: Throwable) {
             }
             Thread({ handleConnection(socket) }, "CrispConn-${socket.port}").start()
@@ -145,7 +147,7 @@ class CrispServer(
                 output.flush()
 
                 socket.soTimeout = 0
-                val client = WsClient(socket, output)
+                val client = WsClient(socket, socket.getOutputStream())
                 clients.add(client)
                 onClientCountChanged(clients.size)
                 client.sendText(lastMetaJson)
@@ -282,7 +284,7 @@ class CrispServer(
 
     private class WsClient(
         private val socket: Socket,
-        private val out: BufferedOutputStream
+        private val out: java.io.OutputStream
     ) {
         val closed = AtomicBoolean(false)
         private val writeExec: ExecutorService = Executors.newSingleThreadExecutor()
@@ -299,8 +301,8 @@ class CrispServer(
         }
 
         fun sendVideo(frameBytes: ByteArray, isKeyframe: Boolean) {
-            // Drop stale non-keyframes immediately if previous frame is still flushing.
-            if (!isKeyframe && queuedVideoFrames >= 1) return
+            // Allow tiny burst absorption (2 frames) while still bounding latency.
+            if (!isKeyframe && queuedVideoFrames >= 2) return
             queuedVideoFrames++
             writeExec.execute {
                 try {
@@ -315,28 +317,31 @@ class CrispServer(
             if (closed.get()) return
             try {
                 val len = payload.size
-                out.write(0x80 or (opcode and 0x0F))
+                val hdrLen = when {
+                    len <= 125 -> 2
+                    len <= 65535 -> 4
+                    else -> 10
+                }
+                val packet = ByteArray(hdrLen + len)
+                packet[0] = (0x80 or (opcode and 0x0F)).toByte()
                 when {
-                    len <= 125 -> out.write(len)
+                    len <= 125 -> packet[1] = len.toByte()
                     len <= 65535 -> {
-                        out.write(126)
-                        out.write((len ushr 8) and 0xFF)
-                        out.write(len and 0xFF)
+                        packet[1] = 126
+                        packet[2] = ((len ushr 8) and 0xFF).toByte()
+                        packet[3] = (len and 0xFF).toByte()
                     }
                     else -> {
-                        out.write(127)
-                        out.write(0)
-                        out.write(0)
-                        out.write(0)
-                        out.write(0)
-                        out.write((len ushr 24) and 0xFF)
-                        out.write((len ushr 16) and 0xFF)
-                        out.write((len ushr 8) and 0xFF)
-                        out.write(len and 0xFF)
+                        packet[1] = 127
+                        packet[6] = ((len ushr 24) and 0xFF).toByte()
+                        packet[7] = ((len ushr 16) and 0xFF).toByte()
+                        packet[8] = ((len ushr 8) and 0xFF).toByte()
+                        packet[9] = (len and 0xFF).toByte()
                     }
                 }
-                out.write(payload)
-                out.flush()
+                System.arraycopy(payload, 0, packet, hdrLen, len)
+                // Single contiguous write avoids Nagle/fragmentation overhead on Wi-Fi.
+                out.write(packet)
             } catch (_: Throwable) {
                 close()
             }

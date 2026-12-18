@@ -11,8 +11,10 @@ import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.media.projection.MediaProjection
 import android.media.projection.MediaProjectionManager
+import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.IBinder
+import android.os.PowerManager
 
 /**
  * Foreground service owning MediaProjection, hardware encoder, and CrispServer.
@@ -31,6 +33,8 @@ class ScreenShareService : Service() {
     private var projection: MediaProjection? = null
     private var streamer: ScreenStreamer? = null
     private var server: CrispServer? = null
+    private var wifiLock: WifiManager.WifiLock? = null
+    private var wakeLock: PowerManager.WakeLock? = null
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -118,8 +122,47 @@ class ScreenShareService : Service() {
         }
     }
 
+    private fun acquirePerformanceLocks() {
+        try {
+            val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
+            val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+            } else {
+                @Suppress("DEPRECATION")
+                WifiManager.WIFI_MODE_FULL_HIGH_PERF
+            }
+            wifiLock = wm.createWifiLock(mode, "CrispDesk:LowLatencyWifi").apply {
+                setReferenceCounted(false)
+                acquire()
+            }
+        } catch (_: Throwable) {
+        }
+        try {
+            val pm = applicationContext.getSystemService(Context.POWER_SERVICE) as PowerManager
+            wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "CrispDesk:StreamWake").apply {
+                setReferenceCounted(false)
+                acquire()
+            }
+        } catch (_: Throwable) {
+        }
+    }
+
+    private fun releasePerformanceLocks() {
+        try {
+            wifiLock?.let { if (it.isHeld) it.release() }
+        } catch (_: Throwable) {
+        }
+        wifiLock = null
+        try {
+            wakeLock?.let { if (it.isHeld) it.release() }
+        } catch (_: Throwable) {
+        }
+        wakeLock = null
+    }
+
     private fun startPipeline(resultCode: Int, resultData: Intent) {
         stopAll()
+        acquirePerformanceLocks()
         try {
             val mpm = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
             val mp = mpm.getMediaProjection(resultCode, resultData)
@@ -212,6 +255,7 @@ class ScreenShareService : Service() {
         } catch (_: Throwable) {
         }
         projection = null
+        releasePerformanceLocks()
         HostState.isStreaming = false
         HostState.clientCount = 0
         HostState.resolutionLabel = "—"

@@ -11,12 +11,34 @@ android {
         applicationId = "dev.crispdesk.host"
         minSdk = 26
         targetSdk = 34
-        versionCode = 2
-        versionName = "0.2.1"
+        versionCode = 3
+        versionName = "0.2.2"
+    }
+
+    signingConfigs {
+        create("crispPersistent") {
+            val ksPath = System.getenv("CRISPDESK_KEYSTORE_PATH")
+            if (!ksPath.isNullOrBlank() && file(ksPath).exists()) {
+                storeFile = file(ksPath)
+                storePassword = System.getenv("CRISPDESK_KEYSTORE_PASS") ?: "crispdesk-dev-sign"
+                keyAlias = "crispdesk"
+                keyPassword = System.getenv("CRISPDESK_KEYSTORE_PASS") ?: "crispdesk-dev-sign"
+            }
+        }
     }
 
     buildTypes {
+        debug {
+            val ksPath = System.getenv("CRISPDESK_KEYSTORE_PATH")
+            if (!ksPath.isNullOrBlank() && file(ksPath).exists()) {
+                signingConfig = signingConfigs.getByName("crispPersistent")
+            }
+        }
         release {
+            val ksPath = System.getenv("CRISPDESK_KEYSTORE_PATH")
+            if (!ksPath.isNullOrBlank() && file(ksPath).exists()) {
+                signingConfig = signingConfigs.getByName("crispPersistent")
+            }
             isMinifyEnabled = false
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
