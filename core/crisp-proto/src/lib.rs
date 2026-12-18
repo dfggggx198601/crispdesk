@@ -14,6 +14,10 @@ pub const TAG_MOUSE_UP: u8 = 0x03;
 pub const TAG_WHEEL: u8 = 0x04;
 pub const TAG_KEY_DOWN: u8 = 0x05;
 pub const TAG_KEY_UP: u8 = 0x06;
+pub const TAG_TOUCH: u8 = 0x07;
+pub const TAG_ANDROID_NAV: u8 = 0x08;
+pub const TAG_TEXT_INPUT: u8 = 0x09;
+pub const TAG_CONTROL: u8 = 0x0A;
 pub const TAG_VIDEO_CHUNK: u8 = 0x10;
 
 /// Supported video codecs.
@@ -248,6 +252,177 @@ impl KeyEventFrame {
     }
 }
 
+/// Touch event action for mobile hosts (Android / iOS).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum TouchAction {
+    Down = 0,
+    Move = 1,
+    Up = 2,
+    Cancel = 3,
+}
+
+impl TouchAction {
+    pub fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            0 => Some(Self::Down),
+            1 => Some(Self::Move),
+            2 => Some(Self::Up),
+            3 => Some(Self::Cancel),
+            _ => None,
+        }
+    }
+}
+
+/// 11-byte touch event frame (normalized 0..=65535 screen coordinates).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TouchEventFrame {
+    pub action: TouchAction,
+    pub pointer_id: u8,
+    pub x: u16,
+    pub y: u16,
+    pub seq: u32,
+}
+
+impl TouchEventFrame {
+    pub const SIZE: usize = 11;
+
+    pub fn encode(&self) -> [u8; Self::SIZE] {
+        let mut buf = [0u8; Self::SIZE];
+        buf[0] = TAG_TOUCH;
+        buf[1] = self.action as u8;
+        buf[2] = self.pointer_id;
+        buf[3..5].copy_from_slice(&self.x.to_le_bytes());
+        buf[5..7].copy_from_slice(&self.y.to_le_bytes());
+        buf[7..11].copy_from_slice(&self.seq.to_le_bytes());
+        buf
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self, ProtoError> {
+        if bytes.len() < Self::SIZE {
+            return Err(ProtoError::Truncated {
+                expected: Self::SIZE,
+                actual: bytes.len(),
+            });
+        }
+        if bytes[0] != TAG_TOUCH {
+            return Err(ProtoError::InvalidTag(bytes[0]));
+        }
+        let action = TouchAction::from_u8(bytes[1])
+            .ok_or(ProtoError::InvalidValue("unknown touch action"))?;
+        Ok(Self {
+            action,
+            pointer_id: bytes[2],
+            x: u16::from_le_bytes([bytes[3], bytes[4]]),
+            y: u16::from_le_bytes([bytes[5], bytes[6]]),
+            seq: u32::from_le_bytes([bytes[7], bytes[8], bytes[9], bytes[10]]),
+        })
+    }
+}
+
+/// Global Android navigation and system action codes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum AndroidNavAction {
+    Back = 1,
+    Home = 2,
+    Recents = 3,
+    Notifications = 4,
+    QuickSettings = 5,
+    PowerDialog = 6,
+    LockScreen = 7,
+    TakeScreenshot = 8,
+    RequestKeyframe = 9,
+}
+
+impl AndroidNavAction {
+    pub fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            1 => Some(Self::Back),
+            2 => Some(Self::Home),
+            3 => Some(Self::Recents),
+            4 => Some(Self::Notifications),
+            5 => Some(Self::QuickSettings),
+            6 => Some(Self::PowerDialog),
+            7 => Some(Self::LockScreen),
+            8 => Some(Self::TakeScreenshot),
+            9 => Some(Self::RequestKeyframe),
+            _ => None,
+        }
+    }
+}
+
+/// 2-byte Android global navigation/control command frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AndroidNavFrame {
+    pub action: AndroidNavAction,
+}
+
+impl AndroidNavFrame {
+    pub const SIZE: usize = 2;
+
+    pub fn encode(&self) -> [u8; Self::SIZE] {
+        [TAG_ANDROID_NAV, self.action as u8]
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self, ProtoError> {
+        if bytes.len() < Self::SIZE {
+            return Err(ProtoError::Truncated {
+                expected: Self::SIZE,
+                actual: bytes.len(),
+            });
+        }
+        if bytes[0] != TAG_ANDROID_NAV {
+            return Err(ProtoError::InvalidTag(bytes[0]));
+        }
+        let action = AndroidNavAction::from_u8(bytes[1])
+            .ok_or(ProtoError::InvalidValue("unknown android nav action"))?;
+        Ok(Self { action })
+    }
+}
+
+/// Variable-length UTF-8 text injection frame (3-byte header + UTF-8 bytes, up to 64 KiB).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TextInputFrame {
+    pub text: String,
+}
+
+impl TextInputFrame {
+    pub fn encode(&self) -> Result<Vec<u8>, ProtoError> {
+        let raw = self.text.as_bytes();
+        let len = u16::try_from(raw.len())
+            .map_err(|_| ProtoError::InvalidValue("text payload exceeds 65535 bytes"))?;
+        let mut out = Vec::with_capacity(3 + raw.len());
+        out.push(TAG_TEXT_INPUT);
+        out.extend_from_slice(&len.to_le_bytes());
+        out.extend_from_slice(raw);
+        Ok(out)
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self, ProtoError> {
+        if bytes.len() < 3 {
+            return Err(ProtoError::Truncated {
+                expected: 3,
+                actual: bytes.len(),
+            });
+        }
+        if bytes[0] != TAG_TEXT_INPUT {
+            return Err(ProtoError::InvalidTag(bytes[0]));
+        }
+        let len = usize::from(u16::from_le_bytes([bytes[1], bytes[2]]));
+        if bytes.len() < 3 + len {
+            return Err(ProtoError::Truncated {
+                expected: 3 + len,
+                actual: bytes.len(),
+            });
+        }
+        let text = std::str::from_utf8(&bytes[3..3 + len])
+            .map_err(|_| ProtoError::InvalidValue("invalid utf-8 text payload"))?
+            .to_owned();
+        Ok(Self { text })
+    }
+}
+
 /// Video chunk flags.
 pub const VIDEO_FLAG_KEYFRAME: u8 = 0x01;
 pub const VIDEO_FLAG_END_OF_FRAME: u8 = 0x02;
@@ -376,6 +551,29 @@ mod tests {
         let decoded = VideoChunkHeader::decode(&encoded).unwrap();
         assert_eq!(decoded, hdr);
         assert!(decoded.is_keyframe());
+    }
+
+    #[test]
+    fn touch_nav_and_text_frames_roundtrip() {
+        let touch = TouchEventFrame {
+            action: TouchAction::Move,
+            pointer_id: 0,
+            x: 12345,
+            y: 54321,
+            seq: 88,
+        };
+        assert_eq!(TouchEventFrame::decode(&touch.encode()).unwrap(), touch);
+
+        let nav = AndroidNavFrame {
+            action: AndroidNavAction::Back,
+        };
+        assert_eq!(AndroidNavFrame::decode(&nav.encode()).unwrap(), nav);
+
+        let txt = TextInputFrame {
+            text: "你好 CrispDesk!".to_owned(),
+        };
+        let enc = txt.encode().unwrap();
+        assert_eq!(TextInputFrame::decode(&enc).unwrap(), txt);
     }
 
     #[test]

@@ -1,0 +1,398 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>CrispDesk · Android Remote</title>
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; user-select: none; }
+  html, body {
+    margin: 0; padding: 0; width: 100%; height: 100%;
+    background: #090b10; color: #e2e8f0;
+    font-family: system-ui, -apple-system, Segoe UI, sans-serif;
+    overflow: hidden;
+  }
+  .layout {
+    display: flex; flex-direction: column; width: 100%; height: 100%;
+    align-items: center; justify-content: space-between; padding: 10px 12px 12px;
+    gap: 8px;
+  }
+  .topbar {
+    display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
+    background: rgba(20, 25, 36, 0.9); border: 1px solid #1e293b;
+    padding: 6px 12px; border-radius: 999px; font-size: 12px;
+  }
+  .dot { width: 8px; height: 8px; border-radius: 50%; background: #f59e0b; display: inline-block; }
+  .dot.ok { background: #10b981; }
+  .dot.err { background: #ef4444; }
+  .stage {
+    flex: 1; min-height: 0; width: 100%; display: flex;
+    align-items: center; justify-content: center; position: relative;
+  }
+  canvas {
+    max-width: 100%; max-height: 100%;
+    border-radius: 14px; background: #000;
+    box-shadow: 0 12px 42px rgba(0,0,0,0.65);
+    border: 1px solid #1f2937;
+    cursor: pointer; touch-action: none;
+  }
+  .dock {
+    display: flex; align-items: center; gap: 6px; flex-wrap: wrap; justify-content: center;
+    background: rgba(20, 25, 36, 0.92); border: 1px solid #1e293b;
+    padding: 6px 10px; border-radius: 14px;
+  }
+  button {
+    background: #1e293b; color: #e2e8f0; border: 1px solid #334155;
+    border-radius: 8px; padding: 6px 11px; font-size: 12px; cursor: pointer;
+  }
+  button:hover { background: #334155; }
+  button:active { transform: scale(0.97); }
+  .textBox {
+    display: flex; gap: 6px; align-items: center;
+  }
+  input[type=text], input[type=password] {
+    background: #0f172a; color: #f8fafc; border: 1px solid #334155;
+    border-radius: 8px; padding: 6px 10px; font-size: 12px; outline: none;
+    user-select: text; width: 180px;
+  }
+  input:focus { border-color: #3b82f6; }
+  #authOverlay {
+    position: fixed; inset: 0; background: rgba(9, 11, 16, 0.94);
+    display: none; align-items: center; justify-content: center; z-index: 20;
+  }
+  .authCard {
+    background: #131823; border: 1px solid #1e293b; border-radius: 16px;
+    padding: 22px; width: 320px; display: flex; flex-direction: column; gap: 12px;
+  }
+  .authCard h3 { margin: 0; font-size: 16px; }
+  .authCard input { width: 100%; font-size: 16px; letter-spacing: 2px; text-align: center; }
+</style>
+</head>
+<body>
+<div class="layout">
+  <div class="topbar">
+    <span class="dot" id="dot"></span>
+    <span id="status">正在连接…</span>
+    <span id="stats" style="color:#94a3b8"></span>
+  </div>
+  <div class="stage">
+    <canvas id="screen" width="720" height="1280"></canvas>
+  </div>
+  <div class="dock">
+    <button data-nav="1" title="返回 (也可右键点击画面)">◀ 返回</button>
+    <button data-nav="2">● 主页</button>
+    <button data-nav="3">■ 多任务</button>
+    <button data-nav="4">▾ 通知栏</button>
+    <button data-nav="7">锁屏</button>
+    <button data-nav="9">刷新画面</button>
+    <div class="textBox">
+      <input id="textInput" type="text" placeholder="输入中/英文回车发送到手机…" />
+      <button id="sendTextBtn">发送</button>
+      <button id="bkspBtn" title="退格删除">⌫</button>
+    </div>
+  </div>
+</div>
+
+<div id="authOverlay">
+  <div class="authCard">
+    <h3>CrispDesk 访问码</h3>
+    <input id="tokenInput" type="password" placeholder="输入手机上的 6 位码" maxlength="16" />
+    <button id="connectBtn" style="background:#10b981;color:#042f2e;border:none;font-weight:700">连接手机</button>
+  </div>
+</div>
+
+<script>
+(() => {
+  const TAG_WHEEL = 0x04;
+  const TAG_TOUCH = 0x07;
+  const TAG_ANDROID_NAV = 0x08;
+  const TAG_TEXT_INPUT = 0x09;
+  const TAG_VIDEO_CHUNK = 0x10;
+  const VIDEO_HDR_SIZE = 20;
+
+  const canvas = document.getElementById('screen');
+  const ctx = canvas.getContext('2d', { alpha: false, desynchronized: true });
+  const dot = document.getElementById('dot');
+  const statusEl = document.getElementById('status');
+  const statsEl = document.getElementById('stats');
+  const textInput = document.getElementById('textInput');
+  const authOverlay = document.getElementById('authOverlay');
+  const tokenInput = document.getElementById('tokenInput');
+
+  const params = new URLSearchParams(location.search);
+  let token = params.get('token') || sessionStorage.getItem('crisp_token') || '';
+  if (params.has('token')) {
+    sessionStorage.setItem('crisp_token', token);
+    params.delete('token');
+    const clean = location.pathname + (params.toString() ? '?' + params.toString() : '');
+    history.replaceState(null, '', clean);
+  }
+
+  let ws = null;
+  let decoder = null;
+  let configured = false;
+  let waitedKeyframe = false;
+  let videoW = 720, videoH = 1280;
+  let deviceName = 'Android';
+  let a11yEnabled = false;
+  let seq = 1;
+  let decodedFrames = 0;
+  let rxBytes = 0;
+  let lastStatAt = performance.now();
+
+  function setStatus(text, cls) {
+    statusEl.textContent = text;
+    dot.className = 'dot' + (cls ? ' ' + cls : '');
+  }
+
+  function ensureDecoder(width, height) {
+    if (!('VideoDecoder' in window)) {
+      setStatus('当前浏览器不支持 WebCodecs，请用最新版 Chrome / Edge 打开', 'err');
+      return;
+    }
+    if (decoder && configured && videoW === width && videoH === height) return;
+    if (decoder) {
+      try { decoder.close(); } catch {}
+    }
+    videoW = width;
+    videoH = height;
+    canvas.width = width;
+    canvas.height = height;
+    waitedKeyframe = false;
+
+    decoder = new VideoDecoder({
+      output(frame) {
+        if (canvas.width !== frame.displayWidth || canvas.height !== frame.displayHeight) {
+          canvas.width = frame.displayWidth;
+          canvas.height = frame.displayHeight;
+        }
+        ctx.drawImage(frame, 0, 0, canvas.width, canvas.height);
+        frame.close();
+        decodedFrames++;
+      },
+      error(e) {
+        console.error('VideoDecoder error:', e);
+        configured = false;
+        sendNav(9); // Request keyframe
+      },
+    });
+    decoder.configure({
+      codec: 'avc1.640028',
+      hardwareAcceleration: 'prefer-hardware',
+      optimizeForLatency: true,
+    });
+    configured = true;
+  }
+
+  function connect() {
+    if (!token) {
+      authOverlay.style.display = 'flex';
+      tokenInput.focus();
+      return;
+    }
+    authOverlay.style.display = 'none';
+    setStatus('正在连接手机…');
+    const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+    const url = `${proto}//${location.host}/ws?token=${encodeURIComponent(token)}`;
+    ws = new WebSocket(url);
+    ws.binaryType = 'arraybuffer';
+
+    ws.onopen = () => {
+      setStatus(`已连接 ${deviceName}`, 'ok');
+      sendNav(9);
+    };
+
+    ws.onmessage = (ev) => {
+      if (typeof ev.data === 'string') {
+        try {
+          const msg = JSON.parse(ev.data);
+          if (msg.type === 'meta') {
+            deviceName = msg.device || 'Android';
+            a11yEnabled = Boolean(msg.a11y);
+            ensureDecoder(msg.width || 720, msg.height || 1280);
+            setStatus(
+              `已连接 ${deviceName}${a11yEnabled ? '' : ' (仅观看·未开无障碍)'}`,
+              'ok'
+            );
+          }
+        } catch {}
+        return;
+      }
+
+      const buf = ev.data;
+      rxBytes += buf.byteLength;
+      if (buf.byteLength <= VIDEO_HDR_SIZE) return;
+      const view = new DataView(buf);
+      if (view.getUint8(0) !== TAG_VIDEO_CHUNK) return;
+
+      const flags = view.getUint8(3);
+      const isKey = (flags & 0x01) !== 0;
+      const tsUs = Number(view.getBigUint64(12, true));
+      const nal = new Uint8Array(buf, VIDEO_HDR_SIZE);
+
+      if (!configured) ensureDecoder(videoW, videoH);
+      if (!decoder || decoder.state !== 'configured') return;
+      if (!waitedKeyframe) {
+        if (!isKey) return;
+        waitedKeyframe = true;
+      }
+      if (decoder.decodeQueueSize > 3 && !isKey) return;
+
+      try {
+        decoder.decode(new EncodedVideoChunk({
+          type: isKey ? 'key' : 'delta',
+          timestamp: tsUs,
+          data: nal,
+        }));
+      } catch (e) {
+        waitedKeyframe = false;
+        sendNav(9);
+      }
+    };
+
+    ws.onclose = () => {
+      setStatus('连接已断开，2 秒后重连…', 'err');
+      waitedKeyframe = false;
+      setTimeout(() => {
+        if (!ws || ws.readyState === WebSocket.CLOSED) connect();
+      }, 2000);
+    };
+  }
+
+  setInterval(() => {
+    const now = performance.now();
+    const dt = (now - lastStatAt) / 1000;
+    if (dt >= 1.0) {
+      const fps = Math.round(decodedFrames / dt);
+      const mbps = ((rxBytes * 8) / dt / 1e6).toFixed(1);
+      statsEl.textContent = `${canvas.width}×${canvas.height} · ${fps} fps · ${mbps} Mbps`;
+      decodedFrames = 0;
+      rxBytes = 0;
+      lastStatAt = now;
+    }
+  }, 1000);
+
+  function sendBin(buf) {
+    if (ws && ws.readyState === WebSocket.OPEN) ws.send(buf);
+  }
+
+  function normCoords(ev) {
+    const r = canvas.getBoundingClientRect();
+    const x = Math.max(0, Math.min(1, (ev.clientX - r.left) / r.width));
+    const y = Math.max(0, Math.min(1, (ev.clientY - r.top) / r.height));
+    return [Math.round(x * 65535), Math.round(y * 65535)];
+  }
+
+  function sendTouch(action, ev) {
+    const [x, y] = normCoords(ev);
+    const buf = new ArrayBuffer(11);
+    const dv = new DataView(buf);
+    dv.setUint8(0, TAG_TOUCH);
+    dv.setUint8(1, action);
+    dv.setUint8(2, 0);
+    dv.setUint16(3, x, true);
+    dv.setUint16(5, y, true);
+    dv.setUint32(7, seq++, true);
+    sendBin(buf);
+  }
+
+  function sendNav(actionCode) {
+    sendBin(new Uint8Array([TAG_ANDROID_NAV, actionCode]));
+  }
+
+  const encoder = new TextEncoder();
+  function sendText(str) {
+    if (!str) return;
+    const raw = encoder.encode(str);
+    if (raw.length > 65535) return;
+    const out = new Uint8Array(3 + raw.length);
+    out[0] = TAG_TEXT_INPUT;
+    out[1] = raw.length & 0xff;
+    out[2] = (raw.length >> 8) & 0xff;
+    out.set(raw, 3);
+    sendBin(out);
+  }
+
+  let dragging = false;
+  canvas.addEventListener('pointerdown', (ev) => {
+    if (ev.button === 2) {
+      ev.preventDefault();
+      sendNav(1); // Right-click = Android Back
+      return;
+    }
+    if (ev.button !== 0) return;
+    ev.preventDefault();
+    dragging = true;
+    canvas.setPointerCapture(ev.pointerId);
+    sendTouch(0, ev);
+  });
+  canvas.addEventListener('pointermove', (ev) => {
+    if (!dragging) return;
+    ev.preventDefault();
+    sendTouch(1, ev);
+  });
+  canvas.addEventListener('pointerup', (ev) => {
+    if (!dragging) return;
+    ev.preventDefault();
+    dragging = false;
+    sendTouch(2, ev);
+  });
+  canvas.addEventListener('pointercancel', (ev) => {
+    if (!dragging) return;
+    dragging = false;
+    sendTouch(3, ev);
+  });
+  canvas.addEventListener('contextmenu', (ev) => ev.preventDefault());
+
+  canvas.addEventListener('wheel', (ev) => {
+    ev.preventDefault();
+    const [x, y] = normCoords(ev);
+    const buf = new ArrayBuffer(15);
+    const dv = new DataView(buf);
+    dv.setUint8(0, TAG_WHEEL);
+    dv.setUint8(1, 0);
+    dv.setUint8(2, 2);
+    dv.setUint16(3, x, true);
+    dv.setUint16(5, y, true);
+    dv.setFloat32(7, ev.deltaX, true);
+    dv.setFloat32(11, ev.deltaY, true);
+    sendBin(buf);
+  }, { passive: false });
+
+  document.querySelectorAll('[data-nav]').forEach((btn) => {
+    btn.addEventListener('click', () => sendNav(Number(btn.dataset.nav)));
+  });
+
+  function flushTextBox() {
+    const val = textInput.value;
+    if (val) {
+      sendText(val);
+      textInput.value = '';
+    }
+  }
+  document.getElementById('sendTextBtn').addEventListener('click', flushTextBox);
+  textInput.addEventListener('keydown', (ev) => {
+    if (ev.key === 'Enter' && !ev.isComposing) {
+      ev.preventDefault();
+      flushTextBox();
+    }
+  });
+  document.getElementById('bkspBtn').addEventListener('click', () => sendText('\b'));
+
+  document.getElementById('connectBtn').addEventListener('click', () => {
+    token = tokenInput.value.trim();
+    if (token) {
+      sessionStorage.setItem('crisp_token', token);
+      connect();
+    }
+  });
+  tokenInput.addEventListener('keydown', (ev) => {
+    if (ev.key === 'Enter') document.getElementById('connectBtn').click();
+  });
+
+  connect();
+})();
+</script>
+</body>
+</html>

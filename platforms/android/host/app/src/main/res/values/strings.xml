@@ -1,0 +1,4 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="a11y_description">Allow CrispDesk to inject remote touch gestures, navigation keys, and text input without root.</string>
+</resources>
