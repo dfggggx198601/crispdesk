@@ -130,6 +130,7 @@
   let ws = null;
   let decoder = null;
   let configured = false;
+  let configuredCodec = '';
   let waitedKeyframe = false;
   let lastFrameId = -1;
   const frameQueue = [];
@@ -179,18 +180,32 @@
     }
   }
 
-  function ensureDecoder(width, height) {
+  function extractAvcCodecFromAnnexB(nal) {
+    for (let i = 0; i + 6 < nal.length; i++) {
+      let off = -1;
+      if (nal[i] === 0 && nal[i + 1] === 0 && nal[i + 2] === 1) off = i + 3;
+      else if (nal[i] === 0 && nal[i + 1] === 0 && nal[i + 2] === 0 && nal[i + 3] === 1) off = i + 4;
+      if (off > 0 && off + 3 < nal.length && (nal[off] & 0x1f) === 7) {
+        const hex = (b) => b.toString(16).padStart(2, '0');
+        return `avc1.${hex(nal[off + 1])}${hex(nal[off + 2])}${hex(nal[off + 3])}`;
+      }
+    }
+    return null;
+  }
+
+  function ensureDecoder(width, height, codecStr = 'avc1.42e02a') {
     if (!('VideoDecoder' in window)) {
       setStatus('WebCodecs 需要 HTTPS 或 127.0.0.1 访问（请通过本地代理打开）', 'err');
       return;
     }
-    if (decoder && configured && videoW === width && videoH === height) return;
+    if (decoder && configured && videoW === width && videoH === height && configuredCodec === codecStr) return;
     if (decoder) {
       try { decoder.close(); } catch {}
     }
     clearFrameQueue();
     videoW = width;
     videoH = height;
+    configuredCodec = codecStr;
     canvas.width = width;
     canvas.height = height;
     waitedKeyframe = false;
@@ -213,7 +228,7 @@
       },
     });
     decoder.configure({
-      codec: 'avc1.64002a',
+      codec: codecStr,
       hardwareAcceleration: 'prefer-hardware',
       optimizeForLatency: true,
     });
@@ -269,6 +284,12 @@
       const tsUs = Number(view.getBigUint64(12, true));
       const nal = new Uint8Array(buf, VIDEO_HDR_SIZE);
 
+      if (isKey) {
+        const detected = extractAvcCodecFromAnnexB(nal);
+        if (detected && (!configured || configuredCodec !== detected)) {
+          ensureDecoder(videoW, videoH, detected);
+        }
+      }
       if (!configured) ensureDecoder(videoW, videoH);
       if (!decoder || decoder.state !== 'configured') return;
       if (!waitedKeyframe) {

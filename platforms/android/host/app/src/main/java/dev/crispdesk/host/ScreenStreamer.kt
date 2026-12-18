@@ -12,28 +12,34 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.HandlerThread
 import android.util.DisplayMetrics
+import android.util.Log
 import android.view.Surface
 import android.view.WindowManager
+import java.io.ByteArrayOutputStream
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * Zero-copy MediaProjection -> VirtualDisplay -> Hardware MediaCodec H.264 encoder.
- * Tuned for ultra-low-latency 60fps streaming (0 B-frames, real-time priority, high operating rate).
+ *
+ * Uses Baseline/Constrained-Baseline + 0 B-frames + high bitrate (12 Mbps) + partial-frame
+ * accumulation + post-scroll IDR settle so scrolling dense text stays sharp with zero ghosting.
  */
 class ScreenStreamer(
     private val context: Context,
     private val projection: MediaProjection,
     private val maxLongEdge: Int = 1280,
     private val targetFps: Int = 60,
-    private val bitrateBps: Int = 7_000_000,
+    private val bitrateBps: Int = 12_000_000,
     private val onMetaChanged: (width: Int, height: Int, fps: Int) -> Unit,
     private val onEncodedFrame: (frameId: Int, timestampUs: Long, keyframe: Boolean, annexB: ByteArray) -> Unit
 ) {
+    companion object {
+        private const val TAG = "CrispStreamer"
+    }
+
     private val running = AtomicBoolean(false)
     private val frameSeq = AtomicInteger(1)
-    @Volatile
-    private var lastKeyframeReqMs: Long = 0L
 
     @Volatile
     private var codec: MediaCodec? = null
@@ -41,9 +47,13 @@ class ScreenStreamer(
     private var virtualDisplay: VirtualDisplay? = null
     private var drainThread: Thread? = null
     private var callbackThread: HandlerThread? = null
+    private var settleHandler: Handler? = null
 
     @Volatile
     private var cachedConfigNals: ByteArray? = null
+
+    @Volatile
+    private var lastKeyframeReqMs: Long = 0L
 
     @Volatile
     var encodedWidth: Int = 0
@@ -52,6 +62,12 @@ class ScreenStreamer(
     @Volatile
     var encodedHeight: Int = 0
         private set
+
+    private val postScrollSettleTask = Runnable {
+        if (running.get()) {
+            requestKeyframe(force = true)
+        }
+    }
 
     fun start() {
         if (!running.compareAndSet(false, true)) return
@@ -66,11 +82,14 @@ class ScreenStreamer(
         enc.start()
 
         callbackThread = HandlerThread("CrispProjectionCb").apply { start() }
+        val cbHandler = Handler(callbackThread!!.looper)
+        settleHandler = cbHandler
+
         projection.registerCallback(object : MediaProjection.Callback() {
             override fun onStop() {
                 stop()
             }
-        }, Handler(callbackThread!!.looper))
+        }, cbHandler)
 
         val vd = projection.createVirtualDisplay(
             "CrispDeskCapture",
@@ -95,49 +114,89 @@ class ScreenStreamer(
     }
 
     private fun configureEncoder(encW: Int, encH: Int): MediaCodec {
-        val baseFormat = { strictLowLatency: Boolean ->
-            MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, encW, encH).apply {
-                setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
-                setInteger(MediaFormat.KEY_BIT_RATE, bitrateBps)
-                setInteger(MediaFormat.KEY_FRAME_RATE, targetFps)
-                setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 3)
-                setInteger(MediaFormat.KEY_BITRATE_MODE, MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR)
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
-                    setInteger(MediaFormat.KEY_PRIORITY, 0) // Realtime
-                }
-                if (strictLowLatency) {
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+        // Try progressively simpler format profiles so one unsupported OEM hint never
+        // causes us to drop KEY_MAX_B_FRAMES=0 or Baseline profile.
+        data class Attempt(
+            val label: String,
+            val profile: Int?,
+            val bitrateMode: Int?,
+            val maxBFramesZero: Boolean
+        )
+
+        val attempts = listOf(
+            Attempt(
+                "Baseline+CBR+0B",
+                MediaCodecInfo.CodecProfileLevel.AVCProfileBaseline,
+                MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR,
+                true
+            ),
+            Attempt(
+                "Baseline+DefaultRC+0B",
+                MediaCodecInfo.CodecProfileLevel.AVCProfileBaseline,
+                null,
+                true
+            ),
+            Attempt(
+                "DefaultProfile+CBR+0B",
+                null,
+                MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR,
+                true
+            ),
+            Attempt(
+                "DefaultProfile+DefaultRC+0B",
+                null,
+                null,
+                true
+            ),
+            Attempt(
+                "Minimal",
+                null,
+                null,
+                false
+            )
+        )
+
+        var lastErr: Throwable? = null
+        for (a in attempts) {
+            val enc = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
+            try {
+                val fmt = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, encW, encH).apply {
+                    setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
+                    setInteger(MediaFormat.KEY_BIT_RATE, bitrateBps)
+                    setInteger(MediaFormat.KEY_FRAME_RATE, targetFps)
+                    setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 2)
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                        setInteger(MediaFormat.KEY_PRIORITY, 0)
+                    }
+                    if (a.profile != null) {
+                        setInteger(MediaFormat.KEY_PROFILE, a.profile)
+                        setInteger(MediaFormat.KEY_LEVEL, MediaCodecInfo.CodecProfileLevel.AVCLevel42)
+                    }
+                    if (a.bitrateMode != null) {
+                        setInteger(MediaFormat.KEY_BITRATE_MODE, a.bitrateMode)
+                    }
+                    if (a.maxBFramesZero && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                         setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0)
                     }
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                        setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
-                    }
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-                        setInteger(MediaFormat.KEY_OPERATING_RATE, targetFps)
-                    }
+                    // Repeat static frame after 150ms so screen never freezes on a blurry frame.
+                    setLong(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, 150_000L)
                 }
-                setLong(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, 250_000L)
+                enc.configure(fmt, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+                Log.i(TAG, "Configured ${enc.name} with ${a.label}: ${encW}x${encH}@${targetFps}fps ${bitrateBps / 1_000_000}Mbps")
+                return enc
+            } catch (t: Throwable) {
+                lastErr = t
+                Log.w(TAG, "Attempt ${a.label} rejected by ${enc.name}: ${t.message}")
+                enc.release()
             }
         }
-
-        val enc = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
-        try {
-            enc.configure(baseFormat(true), null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
-            return enc
-        } catch (_: Throwable) {
-            enc.release()
-        }
-
-        // Fallback for strict OEM codecs that reject OPERATING_RATE / LOW_LATENCY hints.
-        val fallback = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
-        fallback.configure(baseFormat(false), null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
-        return fallback
+        throw IllegalStateException("Failed to configure H.264 encoder", lastErr)
     }
 
-    fun requestKeyframe() {
+    fun requestKeyframe(force: Boolean = false) {
         val enc = codec ?: return
         val now = System.currentTimeMillis()
-        if (now - lastKeyframeReqMs < 400L) return
+        if (!force && now - lastKeyframeReqMs < 350L) return
         lastKeyframeReqMs = now
         try {
             val params = Bundle().apply {
@@ -150,6 +209,8 @@ class ScreenStreamer(
 
     fun stop() {
         if (!running.compareAndSet(true, false)) return
+        settleHandler?.removeCallbacks(postScrollSettleTask)
+        settleHandler = null
         try {
             virtualDisplay?.release()
         } catch (_: Throwable) {
@@ -187,6 +248,9 @@ class ScreenStreamer(
 
     private fun drainLoop(enc: MediaCodec) {
         val info = MediaCodec.BufferInfo()
+        val partialAccum = ByteArrayOutputStream(65536)
+        var partialIsKey = false
+
         while (running.get()) {
             val index = try {
                 enc.dequeueOutputBuffer(info, 10_000L)
@@ -194,7 +258,10 @@ class ScreenStreamer(
                 break
             }
             if (index == MediaCodec.INFO_TRY_AGAIN_LATER) continue
-            if (index == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) continue
+            if (index == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
+                Log.i(TAG, "Encoder output format: ${enc.outputFormat}")
+                continue
+            }
             if (index < 0) continue
 
             try {
@@ -207,25 +274,50 @@ class ScreenStreamer(
 
                     val isConfig = (info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0
                     val isKey = (info.flags and MediaCodec.BUFFER_FLAG_KEY_FRAME) != 0
+                    val isPartial = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
+                        (info.flags and MediaCodec.BUFFER_FLAG_PARTIAL_FRAME) != 0
 
                     if (isConfig) {
                         cachedConfigNals = data
+                    } else if (isPartial) {
+                        partialAccum.write(data)
+                        if (isKey) partialIsKey = true
                     } else {
-                        val payload = if (isKey) {
-                            val cfg = cachedConfigNals
-                            if (cfg != null) {
-                                ByteArray(cfg.size + data.size).also {
-                                    System.arraycopy(cfg, 0, it, 0, cfg.size)
-                                    System.arraycopy(data, 0, it, cfg.size, data.size)
-                                }
-                            } else {
-                                data
-                            }
+                        val fullFrame = if (partialAccum.size() > 0) {
+                            partialAccum.write(data)
+                            val merged = partialAccum.toByteArray()
+                            partialAccum.reset()
+                            merged
                         } else {
                             data
                         }
+                        val frameIsKey = isKey || partialIsKey
+                        partialIsKey = false
+
+                        val payload = if (frameIsKey) {
+                            val cfg = cachedConfigNals
+                            if (cfg != null) {
+                                ByteArray(cfg.size + fullFrame.size).also {
+                                    System.arraycopy(cfg, 0, it, 0, cfg.size)
+                                    System.arraycopy(fullFrame, 0, it, cfg.size, fullFrame.size)
+                                }
+                            } else {
+                                fullFrame
+                            }
+                        } else {
+                            fullFrame
+                        }
+
+                        // Schedule a crisp keyframe 240ms after motion bursts settle.
+                        if (!frameIsKey && fullFrame.size > 4096) {
+                            settleHandler?.let { h ->
+                                h.removeCallbacks(postScrollSettleTask)
+                                h.postDelayed(postScrollSettleTask, 240L)
+                            }
+                        }
+
                         val id = frameSeq.getAndIncrement()
-                        onEncodedFrame(id, info.presentationTimeUs, isKey, payload)
+                        onEncodedFrame(id, info.presentationTimeUs, frameIsKey, payload)
                     }
                 }
             } finally {
@@ -255,7 +347,6 @@ class ScreenStreamer(
     private fun fitDimensions(rawW: Int, rawH: Int, maxLongEdge: Int): Pair<Int, Int> {
         val longEdge = maxOf(rawW, rawH).coerceAtLeast(16)
         val scale = if (longEdge > maxLongEdge) maxLongEdge.toDouble() / longEdge else 1.0
-        // Align to 16px macroblocks for maximum hardware MediaCodec compatibility & speed.
         val w = ((rawW * scale).toInt() and 15.inv()).coerceAtLeast(16)
         val h = ((rawH * scale).toInt() and 15.inv()).coerceAtLeast(16)
         return w to h

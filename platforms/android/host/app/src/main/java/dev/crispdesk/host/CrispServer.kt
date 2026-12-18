@@ -15,6 +15,7 @@ import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * Zero-dependency HTTP + RFC 6455 WebSocket server embedded in CrispDesk Android Host.
@@ -289,8 +290,7 @@ class CrispServer(
     ) {
         val closed = AtomicBoolean(false)
         private val writeExec: ExecutorService = Executors.newSingleThreadExecutor()
-        @Volatile
-        private var queuedVideoFrames = 0
+        private val queuedVideoFrames = AtomicInteger(0)
         @Volatile
         private var droppingUntilKeyframe = false
 
@@ -304,22 +304,20 @@ class CrispServer(
         }
 
         fun sendVideo(frameBytes: ByteArray, isKeyframe: Boolean) {
-            // Never drop a single middle P-frame and keep sending later P-frames (causes H.264 ghosting).
-            // Only shed load on genuine backlog (> 10 frames), then wait cleanly for the next IDR keyframe.
             if (droppingUntilKeyframe) {
                 if (!isKeyframe) return
                 droppingUntilKeyframe = false
-            } else if (!isKeyframe && queuedVideoFrames >= 10) {
+            } else if (!isKeyframe && queuedVideoFrames.get() >= 12) {
                 droppingUntilKeyframe = true
                 onKeyframeRequested()
                 return
             }
-            queuedVideoFrames++
+            queuedVideoFrames.incrementAndGet()
             writeExec.execute {
                 try {
                     writeWsFrame(0x2, frameBytes)
                 } finally {
-                    queuedVideoFrames = (queuedVideoFrames - 1).coerceAtLeast(0)
+                    queuedVideoFrames.decrementAndGet()
                 }
             }
         }
