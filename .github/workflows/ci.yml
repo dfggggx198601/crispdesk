@@ -43,7 +43,7 @@ jobs:
           ANDROID_KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_B64 }}
         run: |
           if [ -n "$ANDROID_KEYSTORE_B64" ]; then
-            echo "$ANDROID_KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/crispdesk-android.jks"
+            printf '%s' "$ANDROID_KEYSTORE_B64" | tr -d '[:space:]' | base64 -d > "$RUNNER_TEMP/crispdesk-android.jks"
             echo "CRISPDESK_KEYSTORE_PATH=$RUNNER_TEMP/crispdesk-android.jks" >> "$GITHUB_ENV"
           fi
       - name: Build CrispDesk Android Host Debug APK
