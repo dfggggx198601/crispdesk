@@ -1,0 +1,9 @@
+[package]
+name = "crisp-transport"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+crisp-proto = { path = "../crisp-proto" }

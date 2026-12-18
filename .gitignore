@@ -1,0 +1,30 @@
+# Rust / Cargo
+/target
+**/target
+Cargo.lock
+
+# Flutter / Dart
+.dart_tool/
+.packages
+build/
+.flutter-plugins
+.flutter-plugins-dependencies
+
+# Native builds
+*.exe
+*.dll
+*.so
+*.dylib
+*.lib
+*.a
+*.pdb
+*.obj
+*.o
+
+# IDE & OS
+.vscode/
+.idea/
+.DS_Store
+._*
+Thumbs.db
+*.log

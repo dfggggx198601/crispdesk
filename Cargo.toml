@@ -1,0 +1,16 @@
+[workspace]
+resolver = "2"
+members = [
+    "core/crisp-proto",
+    "core/crisp-transport",
+    "core/crisp-media",
+    "core/crisp-input",
+    "core/crisp-ffi",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+repository = "https://github.com/dfggggx198601/crispdesk"
+rust-version = "1.82"
