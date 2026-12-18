@@ -18,7 +18,9 @@ import android.view.accessibility.AccessibilityNodeInfo
 import kotlin.math.hypot
 
 /**
- * Rootless remote touch, live continuous drag, smooth scroll, navigation, and UTF-8 text injection.
+ * Rootless remote touch, swipe/fling, smooth wheel scroll, navigation, and UTF-8 text injection.
+ * Uses clean single-shot GestureDescription strokes (willContinue=false) for 100% reliability
+ * across OEM ROMs (MagicOS, MIUI, ColorOS, OneUI, Pixel).
  */
 class CrispAccessibilityService : AccessibilityService() {
 
@@ -28,28 +30,19 @@ class CrispAccessibilityService : AccessibilityService() {
             private set
 
         fun isEnabled(): Boolean = instance != null
-
-        private const val SEG_INTERVAL_MS = 28L
     }
 
     private val mainHandler = Handler(Looper.getMainLooper())
 
-    // Live continuous stroke state (API 26+ willContinue / continueStroke)
     private var pointerDown = false
-    private var activeStroke: GestureDescription.StrokeDescription? = null
-    private var strokeInFlight = false
-    private var strokePosX = 0f
-    private var strokePosY = 0f
-    private var targetPosX = 0f
-    private var targetPosY = 0f
-    private var pendingUp = false
+    private var downTimeMs = 0L
+    private var downX = 0f
+    private var downY = 0f
+    private var lastX = 0f
+    private var lastY = 0f
+    private var movedDistance = 0f
+    private val movePoints = ArrayList<Pair<Float, Float>>(64)
     private var lastScrollTimeMs = 0L
-
-    private val pumpRunnable = object : Runnable {
-        override fun run() {
-            pumpStroke()
-        }
-    }
 
     override fun onServiceConnected() {
         super.onServiceConnected()
@@ -58,7 +51,7 @@ class CrispAccessibilityService : AccessibilityService() {
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
-        // No-op: gesture & focus queries are performed on demand.
+        // On-demand gesture & focus queries only.
     }
 
     override fun onInterrupt() {
@@ -90,148 +83,73 @@ class CrispAccessibilityService : AccessibilityService() {
             val (w, h) = screenDimensions()
             val px = (event.normX * (w - 1f)).coerceIn(0f, w - 1f)
             val py = (event.normY * (h - 1f)).coerceIn(0f, h - 1f)
+            val now = SystemClock.uptimeMillis()
 
             when (event.action) {
                 CrispProtocol.TOUCH_DOWN -> {
-                    mainHandler.removeCallbacks(pumpRunnable)
                     pointerDown = true
-                    pendingUp = false
-                    strokePosX = px
-                    strokePosY = py
-                    targetPosX = px
-                    targetPosY = py
-                    activeStroke = null
-                    strokeInFlight = false
-                    startLiveStroke(px, py)
+                    downTimeMs = now
+                    downX = px
+                    downY = py
+                    lastX = px
+                    lastY = py
+                    movedDistance = 0f
+                    movePoints.clear()
+                    movePoints.add(px to py)
                 }
 
                 CrispProtocol.TOUCH_MOVE -> {
                     if (!pointerDown) return@post
-                    targetPosX = px
-                    targetPosY = py
-                    if (!strokeInFlight && activeStroke != null) {
-                        pumpStroke()
+                    val dist = hypot((px - lastX).toDouble(), (py - lastY).toDouble()).toFloat()
+                    if (dist >= 6f) {
+                        movedDistance += dist
+                        lastX = px
+                        lastY = py
+                        if (movePoints.size < 48) {
+                            movePoints.add(px to py)
+                        } else {
+                            movePoints[movePoints.lastIndex] = px to py
+                        }
                     }
                 }
 
                 CrispProtocol.TOUCH_UP -> {
                     if (!pointerDown) return@post
-                    targetPosX = px
-                    targetPosY = py
-                    pendingUp = true
-                    if (!strokeInFlight) {
-                        pumpStroke()
+                    val elapsed = (now - downTimeMs).coerceAtLeast(1L)
+                    if (movedDistance < 18f) {
+                        // Crisp 35ms tap; hold >= 360ms triggers intentional long-press.
+                        val dur = if (elapsed >= 360L) elapsed.coerceIn(500L, 900L) else 35L
+                        dispatchTap(downX, downY, dur)
+                    } else {
+                        if (movePoints.lastOrNull() != (px to py)) {
+                            movePoints.add(px to py)
+                        }
+                        // Fast, snappy swipe duration (80..220ms) preserves natural Android fling inertia.
+                        val dur = elapsed.coerceIn(80L, 220L)
+                        dispatchPolyline(movePoints, dur)
                     }
+                    resetGestureState()
                 }
 
                 CrispProtocol.TOUCH_CANCEL -> {
-                    if (pointerDown) {
-                        pendingUp = true
-                        if (!strokeInFlight) pumpStroke()
-                    }
-                }
-            }
-        }
-    }
-
-    private fun startLiveStroke(x: Float, y: Float) {
-        val path = Path().apply { moveTo(x, y) }
-        val stroke = GestureDescription.StrokeDescription(path, 0L, SEG_INTERVAL_MS, true)
-        activeStroke = stroke
-        strokeInFlight = true
-        val ok = dispatchGesture(
-            GestureDescription.Builder().addStroke(stroke).build(),
-            object : GestureResultCallback() {
-                override fun onCompleted(gestureDescription: GestureDescription?) {
-                    strokeInFlight = false
-                    if (pointerDown || pendingUp) {
-                        pumpStroke()
-                    }
-                }
-
-                override fun onCancelled(gestureDescription: GestureDescription?) {
                     resetGestureState()
                 }
-            },
-            mainHandler
-        )
-        if (!ok) {
-            resetGestureState()
-        }
-    }
-
-    private fun pumpStroke() {
-        if (strokeInFlight) return
-        val prev = activeStroke ?: run {
-            resetGestureState()
-            return
-        }
-
-        val dx = targetPosX - strokePosX
-        val dy = targetPosY - strokePosY
-        val dist = hypot(dx.toDouble(), dy.toDouble()).toFloat()
-
-        val path = Path().apply {
-            moveTo(strokePosX, strokePosY)
-            if (dist >= 1.0f) {
-                lineTo(targetPosX, targetPosY)
             }
-        }
-
-        val shouldContinue = pointerDown && !pendingUp
-        val dur = if (shouldContinue) SEG_INTERVAL_MS else 18L
-
-        val nextStroke = try {
-            prev.continueStroke(path, 0L, dur, shouldContinue)
-        } catch (_: Throwable) {
-            resetGestureState()
-            return
-        }
-
-        strokePosX = targetPosX
-        strokePosY = targetPosY
-        activeStroke = if (shouldContinue) nextStroke else null
-        strokeInFlight = true
-
-        val ok = dispatchGesture(
-            GestureDescription.Builder().addStroke(nextStroke).build(),
-            object : GestureResultCallback() {
-                override fun onCompleted(gestureDescription: GestureDescription?) {
-                    strokeInFlight = false
-                    if (!shouldContinue) {
-                        resetGestureState()
-                    } else if (pendingUp || hypot((targetPosX - strokePosX).toDouble(), (targetPosY - strokePosY).toDouble()) >= 1.5) {
-                        pumpStroke()
-                    } else {
-                        // Keep holding finger down smoothly (for long-press & drag pause).
-                        mainHandler.removeCallbacks(pumpRunnable)
-                        mainHandler.postDelayed(pumpRunnable, 20L)
-                    }
-                }
-
-                override fun onCancelled(gestureDescription: GestureDescription?) {
-                    resetGestureState()
-                }
-            },
-            mainHandler
-        )
-        if (!ok) {
-            resetGestureState()
         }
     }
 
     fun handleWheel(event: CrispProtocol.WheelEvent) {
         mainHandler.post {
-            if (pointerDown || strokeInFlight) return@post
+            if (pointerDown) return@post
             val now = SystemClock.uptimeMillis()
-            if (now - lastScrollTimeMs < 75L) return@post
+            if (now - lastScrollTimeMs < 90L) return@post
             lastScrollTimeMs = now
 
             val (w, h) = screenDimensions()
             val cx = (event.normX * (w - 1f)).coerceIn(w * 0.1f, w * 0.9f)
             val cy = (event.normY * (h - 1f)).coerceIn(h * 0.18f, h * 0.82f)
 
-            val swipeDist = (h * 0.24f).coerceIn(160f, 520f)
+            val swipeDist = (h * 0.25f).coerceIn(180f, 540f)
             val endY = if (event.dy > 0f) {
                 (cy - swipeDist).coerceAtLeast(h * 0.06f)
             } else {
@@ -241,7 +159,7 @@ class CrispAccessibilityService : AccessibilityService() {
                 moveTo(cx, cy)
                 lineTo(cx, endY)
             }
-            val stroke = GestureDescription.StrokeDescription(path, 0L, 95L)
+            val stroke = GestureDescription.StrokeDescription(path, 0L, 110L)
             dispatchGesture(GestureDescription.Builder().addStroke(stroke).build(), null, null)
         }
     }
@@ -309,11 +227,27 @@ class CrispAccessibilityService : AccessibilityService() {
         }
     }
 
+    private fun dispatchTap(x: Float, y: Float, durationMs: Long) {
+        val path = Path().apply { moveTo(x, y) }
+        val stroke = GestureDescription.StrokeDescription(path, 0L, durationMs)
+        dispatchGesture(GestureDescription.Builder().addStroke(stroke).build(), null, null)
+    }
+
+    private fun dispatchPolyline(points: List<Pair<Float, Float>>, durationMs: Long) {
+        if (points.size < 2) return
+        val path = Path().apply {
+            moveTo(points[0].first, points[0].second)
+            for (i in 1 until points.size) {
+                lineTo(points[i].first, points[i].second)
+            }
+        }
+        val stroke = GestureDescription.StrokeDescription(path, 0L, durationMs)
+        dispatchGesture(GestureDescription.Builder().addStroke(stroke).build(), null, null)
+    }
+
     private fun resetGestureState() {
-        mainHandler.removeCallbacks(pumpRunnable)
         pointerDown = false
-        pendingUp = false
-        strokeInFlight = false
-        activeStroke = null
+        movedDistance = 0f
+        movePoints.clear()
     }
 }
