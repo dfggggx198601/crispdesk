@@ -2,6 +2,7 @@ package dev.crispdesk.host
 
 import android.Manifest
 import android.app.Activity
+import android.app.AlertDialog
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
@@ -31,7 +32,7 @@ class MainActivity : Activity() {
     }
 
     private lateinit var statusBadge: TextView
-    private lateinit var macUrlInput: EditText
+    private lateinit var macRouteSummary: TextView
     private lateinit var a11yStatusText: TextView
     private lateinit var urlText: TextView
     private lateinit var codeText: TextView
@@ -77,11 +78,7 @@ class MainActivity : Activity() {
         }
         container.addView(subtitle)
 
-        // Remote Control My Mac Card (Scheme A fast native fullscreen entry)
-        val savedMacUrl = getSharedPreferences(RemoteViewerActivity.PREFS_NAME, Context.MODE_PRIVATE)
-            .getString(RemoteViewerActivity.PREF_MAC_URL, RemoteViewerActivity.DEFAULT_MAC_URL)
-            ?: RemoteViewerActivity.DEFAULT_MAC_URL
-
+        // Remote Control My Mac Card (Dual-mode 1-tap LAN / Tailscale buttons)
         val macCard = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(16), dp(14), dp(16), dp(16))
@@ -92,53 +89,52 @@ class MainActivity : Activity() {
             }
 
             addView(TextView(this@MainActivity).apply {
-                text = "手机控制我的 Mac / 电脑 (全屏低延迟)"
+                text = "控制我的 Mac (全屏低延迟)"
                 textSize = 15f
                 setTextColor(Color.parseColor("#93C5FD"))
                 typeface = Typeface.DEFAULT_BOLD
             })
 
             addView(TextView(this@MainActivity).apply {
-                text = "支持 60/120fps 硬件解码、触控板/直触切换、⌘⌃⌥⇧ 修饰键栏与文件互传"
+                text = "家里直接点左侧秒连；出门连流量/热点先开 Tailscale 再点右侧"
                 textSize = 12f
                 setTextColor(Color.parseColor("#94A3B8"))
-                setPadding(0, dp(4), 0, dp(10))
+                setPadding(0, dp(4), 0, dp(12))
             })
 
-            macUrlInput = EditText(this@MainActivity).apply {
-                setText(savedMacUrl)
-                hint = RemoteViewerActivity.DEFAULT_MAC_URL
-                textSize = 14f
-                setTextColor(Color.WHITE)
-                setHintTextColor(Color.parseColor("#64748B"))
-                typeface = Typeface.MONOSPACE
-                inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
-                setSingleLine(true)
-                setPadding(dp(12), dp(10), dp(12), dp(10))
-                background = roundedBg("#0B0F19", 10)
-            }
-            addView(macUrlInput, lpMarginBottom(12))
-
-            val macBtnRow = LinearLayout(this@MainActivity).apply {
+            val primaryRow = LinearLayout(this@MainActivity).apply {
                 orientation = LinearLayout.HORIZONTAL
             }
-            val connectAutoBtn = makeButton("全屏连接 Mac", "#3B82F6", "#FFFFFF") {
-                openRemoteMac(startLandscape = false)
+            val lanBtn = makeButton("家里 Wi-Fi 直连", "#10B981", "#042F2E") {
+                openRemoteMac(RemoteViewerActivity.getLanUrl(this@MainActivity), startLandscape = true)
             }
-            val connectLandscapeBtn = makeButton("横屏全屏连接", "#10B981", "#042F2E") {
-                openRemoteMac(startLandscape = true)
+            val tailscaleBtn = makeButton("外网 Tailscale", "#3B82F6", "#FFFFFF") {
+                openRemoteMac(RemoteViewerActivity.getTailscaleUrl(this@MainActivity), startLandscape = true)
             }
-            macBtnRow.addView(
-                connectAutoBtn,
+            primaryRow.addView(
+                lanBtn,
                 LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
                     marginEnd = dp(8)
                 }
             )
-            macBtnRow.addView(
-                connectLandscapeBtn,
+            primaryRow.addView(
+                tailscaleBtn,
                 LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
             )
-            addView(macBtnRow)
+            addView(primaryRow, lpMarginBottom(10))
+
+            macRouteSummary = TextView(this@MainActivity).apply {
+                textSize = 11f
+                setTextColor(Color.parseColor("#64748B"))
+                typeface = Typeface.MONOSPACE
+                setPadding(0, 0, 0, dp(8))
+            }
+            addView(macRouteSummary)
+
+            val editRoutesBtn = makeButton("编辑家里 / 外网地址", "#1E293B", "#CBD5E1") {
+                showEditMacRoutesDialog()
+            }
+            addView(editRoutesBtn)
         }
         container.addView(macCard, lpMarginBottom(18))
 
@@ -246,18 +242,66 @@ class MainActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
-        val latestMacUrl = getSharedPreferences(RemoteViewerActivity.PREFS_NAME, Context.MODE_PRIVATE)
-            .getString(RemoteViewerActivity.PREF_MAC_URL, RemoteViewerActivity.DEFAULT_MAC_URL)
-            ?: RemoteViewerActivity.DEFAULT_MAC_URL
-        if (::macUrlInput.isInitialized && macUrlInput.text.toString() != latestMacUrl && !macUrlInput.hasFocus()) {
-            macUrlInput.setText(latestMacUrl)
-        }
+        refreshMacRouteSummary()
         refreshUi()
     }
 
-    private fun openRemoteMac(startLandscape: Boolean) {
-        val url = RemoteViewerActivity.normalizeUrl(macUrlInput.text?.toString().orEmpty())
-        macUrlInput.setText(url)
+    private fun refreshMacRouteSummary() {
+        if (!::macRouteSummary.isInitialized) return
+        val lan = RemoteViewerActivity.getLanUrl(this).substringBefore("?")
+        val ts = RemoteViewerActivity.getTailscaleUrl(this)
+        macRouteSummary.text = "Wi-Fi: $lan\n外网:  $ts"
+    }
+
+    private fun showEditMacRoutesDialog() {
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(12), dp(20), dp(4))
+        }
+        val lanLabel = TextView(this).apply {
+            text = "家里 Wi-Fi 直连地址 (LAN)"
+            textSize = 12f
+        }
+        val lanInput = EditText(this).apply {
+            setText(RemoteViewerActivity.getLanUrl(this@MainActivity))
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
+            setSingleLine(true)
+        }
+        val tsLabel = TextView(this).apply {
+            text = "外网 Tailscale 地址"
+            textSize = 12f
+            setPadding(0, dp(10), 0, 0)
+        }
+        val tsInput = EditText(this).apply {
+            setText(RemoteViewerActivity.getTailscaleUrl(this@MainActivity))
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
+            setSingleLine(true)
+        }
+        box.addView(lanLabel)
+        box.addView(lanInput)
+        box.addView(tsLabel)
+        box.addView(tsInput)
+
+        AlertDialog.Builder(this)
+            .setTitle("编辑 Mac 连接地址")
+            .setView(box)
+            .setPositiveButton("保存") { _, _ ->
+                val lan = RemoteViewerActivity.normalizeUrl(lanInput.text?.toString().orEmpty())
+                val ts = RemoteViewerActivity.normalizeUrl(tsInput.text?.toString().orEmpty())
+                getSharedPreferences(RemoteViewerActivity.PREFS_NAME, Context.MODE_PRIVATE)
+                    .edit()
+                    .putString(RemoteViewerActivity.PREF_LAN_URL, lan)
+                    .putString(RemoteViewerActivity.PREF_TAILSCALE_URL, ts)
+                    .apply()
+                refreshMacRouteSummary()
+                Toast.makeText(this, "已保存家里 / 外网地址", Toast.LENGTH_SHORT).show()
+            }
+            .setNegativeButton("取消", null)
+            .show()
+    }
+
+    private fun openRemoteMac(rawUrl: String, startLandscape: Boolean) {
+        val url = RemoteViewerActivity.normalizeUrl(rawUrl)
         getSharedPreferences(RemoteViewerActivity.PREFS_NAME, Context.MODE_PRIVATE)
             .edit()
             .putString(RemoteViewerActivity.PREF_MAC_URL, url)

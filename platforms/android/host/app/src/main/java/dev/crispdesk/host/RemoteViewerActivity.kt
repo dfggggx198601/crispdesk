@@ -50,10 +50,24 @@ class RemoteViewerActivity : Activity() {
         const val EXTRA_START_LANDSCAPE = "start_landscape"
         const val PREFS_NAME = "crispdesk_viewer_prefs"
         const val PREF_MAC_URL = "mac_url"
+        const val PREF_LAN_URL = "mac_lan_url"
+        const val PREF_TAILSCALE_URL = "mac_tailscale_url"
         const val PREF_ORIENTATION_MODE = "orientation_mode" // 0 = sensor, 1 = landscape, 2 = portrait
-        const val DEFAULT_MAC_URL = "http://192.168.3.51:7444"
+        const val DEFAULT_LAN_URL = "http://192.168.3.51:7444"
+        const val DEFAULT_TAILSCALE_URL = "https://applemacbook-pro.tail4b87f.ts.net:7443"
+        const val DEFAULT_MAC_URL = DEFAULT_LAN_URL
 
         private const val REQ_FILE_CHOOSER = 3001
+
+        fun getLanUrl(ctx: Context): String {
+            val prefs = ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            return normalizeUrl(prefs.getString(PREF_LAN_URL, DEFAULT_LAN_URL) ?: DEFAULT_LAN_URL)
+        }
+
+        fun getTailscaleUrl(ctx: Context): String {
+            val prefs = ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            return normalizeUrl(prefs.getString(PREF_TAILSCALE_URL, DEFAULT_TAILSCALE_URL) ?: DEFAULT_TAILSCALE_URL)
+        }
 
         fun normalizeUrl(raw: String): String {
             val trimmed = raw.trim()
@@ -514,10 +528,19 @@ class RemoteViewerActivity : Activity() {
             2 -> "屏幕方向：当前锁定竖屏（点击切为自动旋转）"
             else -> "屏幕方向：当前自动旋转（点击锁定横屏）"
         }
+        val usingTailscale = currentUrl.contains(".ts.net", ignoreCase = true) ||
+            currentUrl.startsWith("https://100.", ignoreCase = true) ||
+            currentUrl.startsWith("http://100.", ignoreCase = true)
+        val switchRouteLabel = if (usingTailscale) {
+            "切换到：家里 Wi-Fi 直连 (局域网)"
+        } else {
+            "切换到：外网 Tailscale 直连"
+        }
         val items = arrayOf(
+            switchRouteLabel,
             orientLabel,
             "刷新 / 重新连接 Mac",
-            "修改 Mac 连接地址",
+            "修改当前连接地址",
             "在系统浏览器中打开",
             "退出远程控制"
         )
@@ -526,6 +549,17 @@ class RemoteViewerActivity : Activity() {
             .setItems(items) { _, which ->
                 when (which) {
                     0 -> {
+                        val nextUrl = if (usingTailscale) getLanUrl(this) else getTailscaleUrl(this)
+                        currentUrl = nextUrl
+                        getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                            .edit()
+                            .putString(PREF_MAC_URL, currentUrl)
+                            .apply()
+                        errorBanner.visibility = View.GONE
+                        loadingBar.visibility = View.VISIBLE
+                        webView.loadUrl(currentUrl)
+                    }
+                    1 -> {
                         val next = when (orientationMode) {
                             0 -> 1
                             1 -> 2
@@ -533,19 +567,19 @@ class RemoteViewerActivity : Activity() {
                         }
                         applyOrientationMode(next, save = true)
                     }
-                    1 -> {
+                    2 -> {
                         errorBanner.visibility = View.GONE
                         loadingBar.visibility = View.VISIBLE
                         webView.reload()
                     }
-                    2 -> showChangeUrlDialog()
-                    3 -> {
+                    3 -> showChangeUrlDialog()
+                    4 -> {
                         try {
                             startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(currentUrl)))
                         } catch (_: Throwable) {
                         }
                     }
-                    4 -> finish()
+                    5 -> finish()
                 }
                 hideSystemBars()
             }
