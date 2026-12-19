@@ -30,13 +30,14 @@
     flex: 1; min-height: 0; width: 100%; display: flex;
     align-items: center; justify-content: center; position: relative;
   }
-  canvas {
+  canvas, #videoScreen {
     max-width: 100%; max-height: 100%;
     border-radius: 14px; background: #000;
     box-shadow: 0 12px 42px rgba(0,0,0,0.65);
     border: 1px solid #1f2937;
     cursor: pointer; touch-action: none;
   }
+  #videoScreen { display: none; object-fit: contain; }
   .dock {
     display: flex; align-items: center; gap: 6px; flex-wrap: wrap; justify-content: center;
     background: rgba(20, 25, 36, 0.92); border: 1px solid #1e293b;
@@ -76,6 +77,7 @@
   </div>
   <div class="stage">
     <canvas id="screen" width="720" height="1280"></canvas>
+    <video id="videoScreen" muted autoplay playsinline></video>
   </div>
   <div class="dock">
     <button data-nav="1" title="返回 (也可右键点击画面)">◀ 返回</button>
@@ -110,6 +112,14 @@
   const VIDEO_HDR_SIZE = 20;
 
   const canvas = document.getElementById('screen');
+  const videoEl = document.getElementById('videoScreen');
+  const useWebCodecs = 'VideoDecoder' in window;
+  const useMse = !useWebCodecs && 'MediaSource' in window;
+  const displayEl = useMse ? videoEl : canvas;
+  if (useMse) {
+    canvas.style.display = 'none';
+    videoEl.style.display = 'block';
+  }
   const ctx = canvas.getContext('2d', { alpha: false, desynchronized: true });
   const dot = document.getElementById('dot');
   const statusEl = document.getElementById('status');
@@ -143,6 +153,290 @@
   let renderedFrames = 0;
   let rxBytes = 0;
   let lastStatAt = performance.now();
+
+  // ---- Pure-JS Annex-B H.264 -> fMP4 MSE fallback (works over plain HTTP 192.168.x.x) ----
+  let mse = null;
+  let mseUrl = '';
+  let mseSb = null;
+  let mseReady = false;
+  let mseCodec = '';
+  let mseSeqNum = 1;
+  let mseDts = 0;
+  let mseLastTsUs = -1;
+  let mseQueue = [];
+  let mseAppending = false;
+
+  function splitAnnexBNals(data) {
+    const nals = [];
+    let i = 0;
+    const len = data.length;
+    while (i + 3 < len) {
+      let scLen = 0;
+      if (data[i] === 0 && data[i + 1] === 0 && data[i + 2] === 1) scLen = 3;
+      else if (data[i] === 0 && data[i + 1] === 0 && data[i + 2] === 0 && data[i + 3] === 1) scLen = 4;
+      if (scLen === 0) { i++; continue; }
+      const start = i + scLen;
+      let j = start;
+      while (j + 3 < len) {
+        if (data[j] === 0 && data[j + 1] === 0 && (data[j + 2] === 1 || (data[j + 2] === 0 && data[j + 3] === 1))) break;
+        j++;
+      }
+      const end = (j + 3 < len) ? j : len;
+      if (end > start) nals.push(data.subarray(start, end));
+      i = end;
+    }
+    return nals;
+  }
+
+  function u32be(v) {
+    return new Uint8Array([(v >>> 24) & 0xff, (v >>> 16) & 0xff, (v >>> 8) & 0xff, v & 0xff]);
+  }
+  function u16be(v) {
+    return new Uint8Array([(v >>> 8) & 0xff, v & 0xff]);
+  }
+  function u64be(v) {
+    const hi = Math.floor(v / 4294967296);
+    const lo = v >>> 0;
+    return new Uint8Array([
+      (hi >>> 24) & 0xff, (hi >>> 16) & 0xff, (hi >>> 8) & 0xff, hi & 0xff,
+      (lo >>> 24) & 0xff, (lo >>> 16) & 0xff, (lo >>> 8) & 0xff, lo & 0xff,
+    ]);
+  }
+  function concatBytes(...parts) {
+    let total = 0;
+    for (const p of parts) total += p.length;
+    const out = new Uint8Array(total);
+    let off = 0;
+    for (const p of parts) { out.set(p, off); off += p.length; }
+    return out;
+  }
+  function mp4Box(type, ...parts) {
+    let size = 8;
+    for (const p of parts) size += p.length;
+    const out = new Uint8Array(size);
+    out[0] = (size >>> 24) & 0xff; out[1] = (size >>> 16) & 0xff;
+    out[2] = (size >>> 8) & 0xff; out[3] = size & 0xff;
+    out[4] = type.charCodeAt(0); out[5] = type.charCodeAt(1);
+    out[6] = type.charCodeAt(2); out[7] = type.charCodeAt(3);
+    let off = 8;
+    for (const p of parts) { out.set(p, off); off += p.length; }
+    return out;
+  }
+
+  function buildInitSegment(sps, pps, w, h) {
+    const ftyp = mp4Box('ftyp',
+      new Uint8Array([0x69,0x73,0x6f,0x6d]), // isom
+      u32be(0x200),
+      new Uint8Array([0x69,0x73,0x6f,0x35, 0x61,0x76,0x63,0x31, 0x6d,0x70,0x34,0x31])
+    );
+    const matrix = new Uint8Array([
+      0,1,0,0, 0,0,0,0, 0,0,0,0,
+      0,0,0,0, 0,1,0,0, 0,0,0,0,
+      0,0,0,0, 0,0,0,0, 0x40,0,0,0
+    ]);
+    const mvhd = mp4Box('mvhd',
+      u32be(0), u32be(0), u32be(0), u32be(90000), u32be(0),
+      u32be(0x00010000), u16be(0x0100), new Uint8Array(10),
+      matrix, new Uint8Array(24), u32be(2)
+    );
+    const tkhd = mp4Box('tkhd',
+      u32be(0x00000003), u32be(0), u32be(0), u32be(1), u32be(0), u32be(0),
+      new Uint8Array(8), u16be(0), u16be(0), u16be(0), u16be(0),
+      matrix, u32be(w << 16), u32be(h << 16)
+    );
+    const mdhd = mp4Box('mdhd',
+      u32be(0), u32be(0), u32be(0), u32be(90000), u32be(0), u16be(0x55c4), u16be(0)
+    );
+    const hdlr = mp4Box('hdlr',
+      u32be(0), u32be(0),
+      new Uint8Array([0x76,0x69,0x64,0x65]), // vide
+      new Uint8Array(12),
+      new Uint8Array([0x56,0x69,0x64,0x65,0x6f,0x00])
+    );
+    const vmhd = mp4Box('vmhd', u32be(1), new Uint8Array(8));
+    const urlBox = mp4Box('url ', u32be(1));
+    const dref = mp4Box('dref', u32be(0), u32be(1), urlBox);
+    const dinf = mp4Box('dinf', dref);
+
+    const avcC = mp4Box('avcC',
+      new Uint8Array([1, sps[1], sps[2], sps[3], 0xff, 0xe1]),
+      u16be(sps.length), sps,
+      new Uint8Array([1]), u16be(pps.length), pps
+    );
+    const avc1 = mp4Box('avc1',
+      new Uint8Array(6), u16be(1), new Uint8Array(16),
+      u16be(w), u16be(h), u32be(0x00480000), u32be(0x00480000),
+      u32be(0), u16be(1), new Uint8Array(32), u16be(0x0018), u16be(0xffff),
+      avcC
+    );
+    const stsd = mp4Box('stsd', u32be(0), u32be(1), avc1);
+    const emptySt = (name) => mp4Box(name, u32be(0), u32be(0));
+    const stsz = mp4Box('stsz', u32be(0), u32be(0), u32be(0));
+    const stbl = mp4Box('stbl', stsd, emptySt('stts'), emptySt('stsc'), stsz, emptySt('stco'));
+    const minf = mp4Box('minf', vmhd, dinf, stbl);
+    const mdia = mp4Box('mdia', mdhd, hdlr, minf);
+    const trak = mp4Box('trak', tkhd, mdia);
+    const trex = mp4Box('trex', u32be(0), u32be(1), u32be(1), u32be(1500), u32be(0), u32be(0));
+    const mvex = mp4Box('mvex', trex);
+    const moov = mp4Box('moov', mvhd, trak, mvex);
+    return concatBytes(ftyp, moov);
+  }
+
+  function buildMediaSegment(avccPayload, seqNum, dts, duration, isKey) {
+    const mfhd = mp4Box('mfhd', u32be(0), u32be(seqNum));
+    const tfhd = mp4Box('tfhd', u32be(0x020000), u32be(1)); // default-base-is-moof
+    const tfdt = mp4Box('tfdt', u32be(0x01000000), u64be(dts));
+    const sampleFlags = isKey ? 0x02000000 : 0x01010000;
+    // trun flags: data-offset(0x01) + first-sample-flags(0x04) + sample-duration(0x100) + sample-size(0x200)
+    const trunHeaderSize = 8 + 4 + 4 + 4 + 4 + 4 + 4; // 32 bytes
+    const moofSize = 8 + mfhd.length + (8 + tfhd.length + tfdt.length + trunHeaderSize);
+    const dataOffset = moofSize + 8; // + mdat header
+    const trun = mp4Box('trun',
+      u32be(0x000305), u32be(1), u32be(dataOffset), u32be(sampleFlags),
+      u32be(duration), u32be(avccPayload.length)
+    );
+    const traf = mp4Box('traf', tfhd, tfdt, trun);
+    const moof = mp4Box('moof', mfhd, traf);
+    const mdat = mp4Box('mdat', avccPayload);
+    return concatBytes(moof, mdat);
+  }
+
+  function resetMse() {
+    mseReady = false;
+    mseAppending = false;
+    mseQueue = [];
+    mseSeqNum = 1;
+    mseDts = 0;
+    mseLastTsUs = -1;
+    mseSb = null;
+    if (mse) {
+      try { if (mse.readyState === 'open') mse.endOfStream(); } catch {}
+    }
+    mse = null;
+    if (mseUrl) {
+      try { URL.revokeObjectURL(mseUrl); } catch {}
+      mseUrl = '';
+    }
+  }
+
+  function flushMseQueue() {
+    if (!mseReady || !mseSb || mseSb.updating || mseAppending) return;
+    // Trim old buffer if > 8s accumulated
+    try {
+      if (mseSb.buffered.length > 0) {
+        const start = mseSb.buffered.start(0);
+        const end = mseSb.buffered.end(mseSb.buffered.length - 1);
+        if (end - start > 8) {
+          mseAppending = true;
+          mseSb.remove(start, end - 2);
+          return;
+        }
+      }
+    } catch {}
+    if (mseQueue.length === 0) return;
+    const chunk = mseQueue.shift();
+    try {
+      mseAppending = true;
+      mseSb.appendBuffer(chunk);
+    } catch (e) {
+      console.error('MSE append error:', e);
+      mseAppending = false;
+      resetMse();
+      waitedKeyframe = false;
+      sendNav(9);
+    }
+  }
+
+  function initMseWithSpsPps(sps, pps, codecStr, w, h) {
+    resetMse();
+    const mime = `video/mp4; codecs="${codecStr}"`;
+    if (!MediaSource.isTypeSupported(mime)) {
+      setStatus(`浏览器不支持 MSE 编码 ${codecStr}`, 'err');
+      return;
+    }
+    mseCodec = codecStr;
+    videoW = w;
+    videoH = h;
+    mse = new MediaSource();
+    mseUrl = URL.createObjectURL(mse);
+    videoEl.src = mseUrl;
+    mse.addEventListener('sourceopen', () => {
+      try {
+        mseSb = mse.addSourceBuffer(mime);
+        mseSb.mode = 'segments';
+        mseSb.addEventListener('updateend', () => {
+          mseAppending = false;
+          try {
+            if (videoEl.buffered.length > 0) {
+              const end = videoEl.buffered.end(videoEl.buffered.length - 1);
+              if (end - videoEl.currentTime > 0.14) {
+                videoEl.currentTime = Math.max(0, end - 0.02);
+              }
+            }
+            if (videoEl.paused) videoEl.play().catch(() => {});
+          } catch {}
+          flushMseQueue();
+        });
+        mseReady = true;
+        mseQueue.unshift(buildInitSegment(sps, pps, w, h));
+        flushMseQueue();
+      } catch (e) {
+        console.error('MSE sourceopen error:', e);
+        resetMse();
+      }
+    }, { once: true });
+  }
+
+  if (useMse && 'requestVideoFrameCallback' in HTMLVideoElement.prototype) {
+    const onMseFrame = () => {
+      renderedFrames++;
+      videoEl.requestVideoFrameCallback(onMseFrame);
+    };
+    videoEl.requestVideoFrameCallback(onMseFrame);
+  }
+
+  function feedMseFrame(nal, isKey, tsUs) {
+    const nals = splitAnnexBNals(nal);
+    let sps = null, pps = null;
+    const vclParts = [];
+    for (const n of nals) {
+      const t = n[0] & 0x1f;
+      if (t === 7) sps = n;
+      else if (t === 8) pps = n;
+      else if (t >= 1 && t <= 6) {
+        vclParts.push(u32be(n.length), n);
+      }
+    }
+    if (isKey && sps && pps) {
+      const hex = (b) => b.toString(16).padStart(2, '0');
+      const codecStr = `avc1.${hex(sps[1])}${hex(sps[2])}${hex(sps[3])}`;
+      if (!mse || mseCodec !== codecStr) {
+        initMseWithSpsPps(sps, pps, codecStr, videoW, videoH);
+      }
+    }
+    if (!mse || vclParts.length === 0) return;
+
+    let dur = 1500; // default 1/60s at 90kHz
+    if (mseLastTsUs >= 0 && tsUs > mseLastTsUs) {
+      const deltaTicks = Math.round(((tsUs - mseLastTsUs) * 90) / 1000);
+      dur = Math.max(450, Math.min(9000, deltaTicks));
+    }
+    mseLastTsUs = tsUs;
+
+    const payload = concatBytes(...vclParts);
+    const seg = buildMediaSegment(payload, mseSeqNum++, mseDts, dur, isKey);
+    mseDts += dur;
+
+    if (mseQueue.length > 24 && !isKey) {
+      resetMse();
+      waitedKeyframe = false;
+      sendNav(9);
+      return;
+    }
+    mseQueue.push(seg);
+    if (!('requestVideoFrameCallback' in HTMLVideoElement.prototype)) renderedFrames++;
+    flushMseQueue();
+  }
 
   function setStatus(text, cls) {
     statusEl.textContent = text;
@@ -194,8 +488,13 @@
   }
 
   function ensureDecoder(width, height, codecStr = 'avc1.42e02a') {
-    if (!('VideoDecoder' in window)) {
-      setStatus('WebCodecs 需要 HTTPS 或 127.0.0.1 访问（请通过本地代理打开）', 'err');
+    if (useMse) {
+      videoW = width;
+      videoH = height;
+      return;
+    }
+    if (!useWebCodecs) {
+      setStatus('当前浏览器不支持 WebCodecs 或 MSE 硬件解码', 'err');
       return;
     }
     if (decoder && configured && videoW === width && videoH === height && configuredCodec === codecStr) return;
@@ -284,6 +583,22 @@
       const tsUs = Number(view.getBigUint64(12, true));
       const nal = new Uint8Array(buf, VIDEO_HDR_SIZE);
 
+      if (useMse) {
+        if (!waitedKeyframe) {
+          if (!isKey) return;
+          waitedKeyframe = true;
+          lastFrameId = frameId;
+        } else if (!isKey && lastFrameId >= 0 && frameId !== ((lastFrameId + 1) >>> 0)) {
+          waitedKeyframe = false;
+          sendNav(9);
+          return;
+        } else {
+          lastFrameId = frameId;
+        }
+        feedMseFrame(nal, isKey, tsUs);
+        return;
+      }
+
       if (isKey) {
         const detected = extractAvcCodecFromAnnexB(nal);
         if (detected && (!configured || configuredCodec !== detected)) {
@@ -326,6 +641,7 @@
 
     ws.onclose = () => {
       waitedKeyframe = false;
+      if (useMse) resetMse();
       if (!opened) {
         sessionStorage.removeItem('crisp_token');
         token = '';
@@ -348,7 +664,9 @@
     if (dt >= 1.0) {
       const fps = Math.round(renderedFrames / dt);
       const mbps = ((rxBytes * 8) / dt / 1e6).toFixed(1);
-      statsEl.textContent = `${canvas.width}×${canvas.height} · ${fps} fps · ${mbps} Mbps`;
+      const dispW = useMse ? (videoEl.videoWidth || videoW) : canvas.width;
+      const dispH = useMse ? (videoEl.videoHeight || videoH) : canvas.height;
+      statsEl.textContent = `${dispW}×${dispH} · ${fps} fps · ${mbps} Mbps${useMse ? ' · MSE' : ''}`;
       renderedFrames = 0;
       rxBytes = 0;
       lastStatAt = now;
@@ -360,7 +678,7 @@
   }
 
   function normCoords(ev) {
-    const r = canvas.getBoundingClientRect();
+    const r = displayEl.getBoundingClientRect();
     const x = Math.max(0, Math.min(1, (ev.clientX - r.left) / r.width));
     const y = Math.max(0, Math.min(1, (ev.clientY - r.top) / r.height));
     return [Math.round(x * 65535), Math.round(y * 65535)];
@@ -398,7 +716,8 @@
 
   let dragging = false;
   let lastMoveSentAt = 0;
-  canvas.addEventListener('pointerdown', (ev) => {
+  displayEl.addEventListener('pointerdown', (ev) => {
+    if (useMse && videoEl.paused) videoEl.play().catch(() => {});
     if (ev.button === 2) {
       ev.preventDefault();
       sendNav(1);
@@ -408,10 +727,10 @@
     ev.preventDefault();
     dragging = true;
     lastMoveSentAt = performance.now();
-    canvas.setPointerCapture(ev.pointerId);
+    displayEl.setPointerCapture(ev.pointerId);
     sendTouch(0, ev);
   });
-  canvas.addEventListener('pointermove', (ev) => {
+  displayEl.addEventListener('pointermove', (ev) => {
     if (!dragging) return;
     ev.preventDefault();
     const now = performance.now();
@@ -419,20 +738,20 @@
     lastMoveSentAt = now;
     sendTouch(1, ev);
   });
-  canvas.addEventListener('pointerup', (ev) => {
+  displayEl.addEventListener('pointerup', (ev) => {
     if (!dragging) return;
     ev.preventDefault();
     dragging = false;
     sendTouch(2, ev);
   });
-  canvas.addEventListener('pointercancel', (ev) => {
+  displayEl.addEventListener('pointercancel', (ev) => {
     if (!dragging) return;
     dragging = false;
     sendTouch(3, ev);
   });
-  canvas.addEventListener('contextmenu', (ev) => ev.preventDefault());
+  displayEl.addEventListener('contextmenu', (ev) => ev.preventDefault());
 
-  canvas.addEventListener('wheel', (ev) => {
+  displayEl.addEventListener('wheel', (ev) => {
     ev.preventDefault();
     const [x, y] = normCoords(ev);
     const buf = new ArrayBuffer(15);
